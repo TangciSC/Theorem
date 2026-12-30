@@ -1,5 +1,5 @@
 @rem
-@rem Gradle 9.8.0 launcher for MoreScript
+@rem Gradle 9.8.0 launcher for Theorem
 @rem Uses local installation at C:/Users/36301/.gradle/wrapper/dists/gradle-9.8.0
 @rem NOTE: this script is custom and does NOT read gradle-wrapper.properties,
 @rem       so a version bump must be applied in both places.

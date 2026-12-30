@@ -7,7 +7,7 @@
 //! - [`visibility`] 视锥 × 暴露面 → 可见性掩码（视角优先准则）
 //!
 //! 本 crate 为纯数值实现：不依赖 Minecraft、不依赖 JNI，可独立单元测试。
-//! Java 侧语义等价实现（回退通路）见 `com.morescript.tools.voxelshader.LightField`。
+//! Java 侧语义等价实现（回退通路）见 `com.theorem.tools.voxelshader.LightField`。
 
 pub mod grid;
 pub mod lighting;

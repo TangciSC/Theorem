@@ -5,13 +5,13 @@
 //!
 //! | 本模块符号 | JNI 入口 | crate |
 //! |---|---|---|
-//! | [`morescript_patina_curvatures`] | `NativePatina.curvatures` | `patina_jni` |
-//! | [`morescript_aetherflow_simulate`] | `NativeAetherflow.simulate` | `aetherflow_jni` |
-//! | [`morescript_magnet_field_lines`] | `NativeMagnet.fieldLines` | `magnet_jni` |
-//! | [`morescript_voxelshader_face_visibility`] | `NativeVoxelShader.faceVisibility` | `voxelshader_jni` |
-//! | [`morescript_voxelshader_shade_faces`] | `NativeVoxelShader.shadeFaces` | `voxelshader_jni` |
-//! | [`morescript_voxelshader_ray_shadow`] | `NativeVoxelShader.rayShadow` | `voxelshader_jni` |
-//! | [`morescript_protocol_signature`] | `NativeProtocol.signature`（**JNI 侧从未实现**） | `voxel_jni` |
+//! | [`theorem_patina_curvatures`] | `NativePatina.curvatures` | `patina_jni` |
+//! | [`theorem_aetherflow_simulate`] | `NativeAetherflow.simulate` | `aetherflow_jni` |
+//! | [`theorem_magnet_field_lines`] | `NativeMagnet.fieldLines` | `magnet_jni` |
+//! | [`theorem_voxelshader_face_visibility`] | `NativeVoxelShader.faceVisibility` | `voxelshader_jni` |
+//! | [`theorem_voxelshader_shade_faces`] | `NativeVoxelShader.shadeFaces` | `voxelshader_jni` |
+//! | [`theorem_voxelshader_ray_shadow`] | `NativeVoxelShader.rayShadow` | `voxelshader_jni` |
+//! | [`theorem_protocol_signature`] | `NativeProtocol.signature`（**JNI 侧从未实现**） | `voxel_jni` |
 //!
 //! ## 共同的失败契约
 //!
@@ -72,11 +72,11 @@ fn dims_of(
 // Patina 曲度
 // ==================================================================
 
-/// [`morescript_patina_curvatures`] 的输出元素个数 = `coords_len / 3`。
+/// [`theorem_patina_curvatures`] 的输出元素个数 = `coords_len / 3`。
 ///
 /// (`curvatures` 按 `par_chunks(3)` 逐方块计算，每方块一个 f32。)
 #[no_mangle]
-pub extern "C" fn morescript_patina_curvatures_out_len(coords_len: usize) -> i64 {
+pub extern "C" fn theorem_patina_curvatures_out_len(coords_len: usize) -> i64 {
     (coords_len / 3) as i64
 }
 
@@ -99,7 +99,7 @@ pub extern "C" fn morescript_patina_curvatures_out_len(coords_len: usize) -> i64
 /// 3. `radius` / `pad` 照抄 JNI 的 `as usize`（`i32` 往返截断后数值不变，
 ///    负 `radius` 在库内表现为「空邻域」，与 JNI 逐位一致）。
 #[no_mangle]
-pub extern "C" fn morescript_patina_curvatures(
+pub extern "C" fn theorem_patina_curvatures(
     solid: *const i8, solid_len: usize,
     size_x: i32, size_y: i32, size_z: i32,
     coords: *const i32, coords_len: usize,
@@ -150,13 +150,13 @@ pub extern "C" fn morescript_patina_curvatures(
 // Aetherflow 羊毛网络
 // ==================================================================
 
-/// [`morescript_aetherflow_simulate`] 的输出元素个数。
+/// [`theorem_aetherflow_simulate`] 的输出元素个数。
 ///
 /// 输出为 `m × n` 条线、每条 `(out_seg+1)` 个点、每点 3 个 f64，其中
 /// `m = top_len/3`、`n = bottom_len/3`、`out_seg = max(segments, 2)`
 /// （物理迭代段数被库内压到 ≤16，但**输出**仍细分到用户精度，见 `aetherflow_lib`）。
 #[no_mangle]
-pub extern "C" fn morescript_aetherflow_simulate_out_len(
+pub extern "C" fn theorem_aetherflow_simulate_out_len(
     top_len: usize,
     bottom_len: usize,
     segments: i32,
@@ -175,7 +175,7 @@ pub extern "C" fn morescript_aetherflow_simulate_out_len(
 /// * `repel_pts`：`4*k` 交错 `(x,y,z,r)` 排斥球，**可为空**（空指针 + 长度 0）。
 ///
 /// 输出为扁平化的 `Vec<Vec<f64>>`（与 JNI 的 `.flatten()` 逐位一致），
-/// 返回写入的 f64 个数（= [`morescript_aetherflow_simulate_out_len`]）。
+/// 返回写入的 f64 个数（= [`theorem_aetherflow_simulate_out_len`]）。
 /// 失败：`ERR_NULL` / `ERR_INVALID` / `ERR_CAPACITY` / `ERR_PANIC`。
 ///
 /// 与 JNI 的差异：
@@ -187,7 +187,7 @@ pub extern "C" fn morescript_aetherflow_simulate_out_len(
 ///    区分开 —— 空输入请传非空指针 + 长度 0）。
 #[no_mangle]
 #[allow(clippy::too_many_arguments)]
-pub extern "C" fn morescript_aetherflow_simulate(
+pub extern "C" fn theorem_aetherflow_simulate(
     top_pts: *const f64, top_len: usize,
     bottom_pts: *const f64, bottom_len: usize,
     segments: i32,
@@ -244,7 +244,7 @@ pub extern "C" fn morescript_aetherflow_simulate(
 // Magnet 磁场线
 // ==================================================================
 
-/// [`morescript_magnet_field_lines`] 的输出缓冲**上界**。
+/// [`theorem_magnet_field_lines`] 的输出缓冲**上界**。
 ///
 /// 每条场线的点数取决于提前终止（出界 / 被捕获 / 进入排斥球），是数据相关的，
 /// 故只能给上界：`1（头部 lineCount）+ seeds + seeds × max_steps × 3`，
@@ -255,7 +255,7 @@ pub extern "C" fn morescript_aetherflow_simulate(
 /// 与后半段长度互相牵制，所以调用方必须一次给足缓冲（不足时返回 `ERR_CAPACITY`）。
 /// `poles` 为空指针 / 长度非 4 的倍数返回 `ERR_NULL` / `ERR_INVALID`。
 #[no_mangle]
-pub extern "C" fn morescript_magnet_field_lines_max_out(
+pub extern "C" fn theorem_magnet_field_lines_max_out(
     poles: *const f64,
     poles_len: usize,
     density: i32,
@@ -291,7 +291,7 @@ pub extern "C" fn morescript_magnet_field_lines_max_out(
 /// `repel_pts` 仍可缺省 —— 判据是「空指针几乎总是编程错误，而非有意义的空输入」。
 #[no_mangle]
 #[allow(clippy::too_many_arguments)]
-pub extern "C" fn morescript_magnet_field_lines(
+pub extern "C" fn theorem_magnet_field_lines(
     poles: *const f64, poles_len: usize,
     repel_pts: *const f64, repel_len: usize,
     domain: *const f64, domain_len: usize,
@@ -338,10 +338,10 @@ pub extern "C" fn morescript_magnet_field_lines(
 // VoxelShader：可见性
 // ==================================================================
 
-/// [`morescript_voxelshader_face_visibility`] 的输出元素个数 = 网格体积
+/// [`theorem_voxelshader_face_visibility`] 的输出元素个数 = 网格体积
 /// （负尺寸按 0 计，与 JNI 的 `max(0)` 一致）。
 #[no_mangle]
-pub extern "C" fn morescript_voxelshader_face_visibility_out_len(
+pub extern "C" fn theorem_voxelshader_face_visibility_out_len(
     size_x: i32,
     size_y: i32,
     size_z: i32,
@@ -366,7 +366,7 @@ pub extern "C" fn morescript_voxelshader_face_visibility_out_len(
 /// 若将来要真正启用视锥剔除，须**同时**改 JNI 与本层（属行为变更，不在本次范围）。
 #[no_mangle]
 #[allow(clippy::too_many_arguments)]
-pub extern "C" fn morescript_voxelshader_face_visibility(
+pub extern "C" fn theorem_voxelshader_face_visibility(
     solid: *const i8, solid_len: usize,
     size_x: i32, size_y: i32, size_z: i32,
     pad: i32,
@@ -412,10 +412,10 @@ pub extern "C" fn morescript_voxelshader_face_visibility(
 // VoxelShader：光照
 // ==================================================================
 
-/// [`morescript_voxelshader_shade_faces`] 的输出元素个数 = `2 × 网格体积`
+/// [`theorem_voxelshader_shade_faces`] 的输出元素个数 = `2 × 网格体积`
 /// （前一半阴影系数，后一半选定面索引；负尺寸按 0 计）。
 #[no_mangle]
-pub extern "C" fn morescript_voxelshader_shade_faces_out_len(
+pub extern "C" fn theorem_voxelshader_shade_faces_out_len(
     size_x: i32,
     size_y: i32,
     size_z: i32,
@@ -441,7 +441,7 @@ pub extern "C" fn morescript_voxelshader_shade_faces_out_len(
 /// 与 JNI 的差异：无行为差异（`cast_shadows` 恒为 `true`、长度校验规则逐条照抄）。
 #[no_mangle]
 #[allow(clippy::too_many_arguments)]
-pub extern "C" fn morescript_voxelshader_shade_faces(
+pub extern "C" fn theorem_voxelshader_shade_faces(
     solid: *const i8, solid_len: usize,
     fill: *const i8, fill_len: usize,
     size_x: i32, size_y: i32, size_z: i32,
@@ -551,7 +551,7 @@ pub extern "C" fn morescript_voxelshader_shade_faces(
 /// 调试通路，Java 侧已有回退逻辑依赖 `false`。
 #[no_mangle]
 #[allow(clippy::too_many_arguments)]
-pub extern "C" fn morescript_voxelshader_ray_shadow(
+pub extern "C" fn theorem_voxelshader_ray_shadow(
     solid: *const i8, solid_len: usize,
     fill: *const i8, fill_len: usize,
     size_x: i32, size_y: i32, size_z: i32,
@@ -608,6 +608,6 @@ pub extern "C" fn morescript_voxelshader_ray_shadow(
 /// 返回值的**符号位是哈希的一部分，合法指纹可以为负**，不要用 `>= 0` 当成功判据；
 /// 唯一失败路径（不可能发生的内存错误导致 panic）返回 `0`。
 #[no_mangle]
-pub extern "C" fn morescript_protocol_signature() -> i64 {
+pub extern "C" fn theorem_protocol_signature() -> i64 {
     ffi_guard!(0, variant_core::protocol_signature())
 }

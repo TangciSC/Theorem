@@ -25,7 +25,7 @@ const ALL_VARIANTS: i32 = voxel_lib::VARIANT_ALL;
 /// 全部关闭（仅 TYPE_FULL）。
 const NO_VARIANTS: i32 = 0;
 
-/// 与 `MoreScriptConfig.voxelEps` 默认值一致（MoreScriptConfig.java:29 = 0.001f）。
+/// 与 `TheoremConfig.voxelEps` 默认值一致（TheoremConfig.java:29 = 0.001f）。
 const EPS: f32 = 0.001;
 
 /// 生成一个轴对齐长方体网格（12 三角形）。

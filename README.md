@@ -1,6 +1,6 @@
 
 
-# MoreScript
+# Theorem
 
 Axiom 编辑器附属 Mod — 提供 Lua 脚本工具、形状生成器、建模工具、模型导入工具。
 

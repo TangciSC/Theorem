@@ -1,0 +1,29 @@
+{
+  "required": true,
+  "package": "com.theorem.mixin",
+  "compatibilityLevel": "JAVA_25",
+  "refmap": "client-Theorem-refmap.json",
+  "client": [
+    "MainMenuBarMixin",
+    "EditorUIRenderMixin",
+    "EditorUIFontMixin",
+    "ToolsWindowFontMixin",
+    "ImGuiCharCallbackMixin",
+    "ImGuiVtxOffsetMixin",
+    "ScissorGuardMixin",
+    "OrthoProjectionMixin",
+    "CameraOrthoProjectionMixin",
+    "GameRendererProjectionTypeMixin",
+    "PlayerLookMixin",
+    "CameraOrthoMixin",
+    "CloudMixin",
+    "GameRendererRotationMixin",
+    "WorldBorderMixin",
+    "MouseGizmoMixin",
+    "AxiomGizmoMixin",
+    "BlueprintPlaceMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

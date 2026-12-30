@@ -156,9 +156,9 @@ pub(crate) fn max_out_for_region(
     HEADER_SIZE as i64 + nx * ny * nz * BLOCK_STRIDE as i64
 }
 
-/// [`morescript_mesh_voxelize`] 的输出缓冲上界。
+/// [`theorem_mesh_voxelize`] 的输出缓冲上界。
 #[no_mangle]
-pub extern "C" fn morescript_mesh_voxelize_max_out(
+pub extern "C" fn theorem_mesh_voxelize_max_out(
     min_x: i32, min_y: i32, min_z: i32,
     max_x: i32, max_y: i32, max_z: i32,
 ) -> i64 {
@@ -169,7 +169,7 @@ pub extern "C" fn morescript_mesh_voxelize_max_out(
 ///
 /// 输入借用调用方内存（零拷贝），输出写进预分配缓冲，返回写入的 i32 个数。
 #[no_mangle]
-pub extern "C" fn morescript_mesh_voxelize(
+pub extern "C" fn theorem_mesh_voxelize(
     verts: *const f64, verts_len: usize,
     faces: *const i32, faces_len: usize,
     min_x: i32, min_y: i32, min_z: i32,
@@ -243,9 +243,9 @@ pub extern "C" fn morescript_mesh_voxelize(
     unsafe { write_out(&result, out, out_cap) }
 }
 
-/// [`morescript_mesh_resample`] 的 `out` 长度（调用方需按此分配）。
+/// [`theorem_mesh_resample`] 的 `out` 长度（调用方需按此分配）。
 #[no_mangle]
-pub extern "C" fn morescript_mesh_resample_out_len(draw_size: i32) -> i64 {
+pub extern "C" fn theorem_mesh_resample_out_len(draw_size: i32) -> i64 {
     // resample 的 out 是 draw_size×draw_size 的索引缓冲
     let s = draw_size.max(0) as i64;
     s * s
@@ -259,7 +259,7 @@ pub extern "C" fn morescript_mesh_resample_out_len(draw_size: i32) -> i64 {
 ///
 /// 返回 `1` 成功 / `0` 失败（与 JNI 的 `boolean` 语义一致）。
 #[no_mangle]
-pub extern "C" fn morescript_mesh_resample(
+pub extern "C" fn theorem_mesh_resample(
     grid: *const i8, grid_len: usize,
     grid_w: i32, grid_h: i32,
     gx0: i32, gy0: i32,
@@ -322,9 +322,9 @@ const _ERR_CAPACITY_USED: i64 = ERR_CAPACITY;
 ///
 /// <p>契约：`threshold` 必须是有限正数；返回 `1` = 已接受，`0` = 参数非法（保持原值）。
 /// 该接口只影响 `variant_mask` 打开薄分区调试位（bit 30）时的分区判定，
-/// 不改变 `morescript_mesh_voxelize` 的签名与既有输出。
+/// 不改变 `theorem_mesh_voxelize` 的签名与既有输出。
 #[no_mangle]
-pub extern "C" fn morescript_thin_set_threshold(threshold: f32) -> i32 {
+pub extern "C" fn theorem_thin_set_threshold(threshold: f32) -> i32 {
     ffi_guard!(0, voxel_lib::set_threshold(threshold))
 }
 
@@ -355,7 +355,7 @@ mod tests {
         v: &[f64], f: &[i32], bounds: [i32; 6], eps: f32, cap: usize,
     ) -> (i64, Vec<i32>) {
         let mut out = vec![0i32; cap];
-        let n = morescript_mesh_voxelize(
+        let n = theorem_mesh_voxelize(
             v.as_ptr(), v.len(), f.as_ptr(), f.len(),
             bounds[0], bounds[1], bounds[2], bounds[3], bounds[4], bounds[5],
             0, 1, 2, 0, 0x7F, eps, 1,
@@ -418,7 +418,7 @@ mod tests {
 
         // 空指针：优先返回 ERR_NULL。
         let mut out = vec![0i32; cap];
-        let n = morescript_mesh_voxelize(
+        let n = theorem_mesh_voxelize(
             std::ptr::null(), 0, f.as_ptr(), f.len(),
             0, 0, 0, 16, 16, 16,
             0, 1, 2, 0, 0x7F, 0.001, 1,

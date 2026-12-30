@@ -1,27 +1,27 @@
 {
   "schemaVersion": 1,
-  "id": "morescript",
+  "id": "theorem",
   "version": "${version}",
-  "name": "MoreScript",
+  "name": "Theorem",
   "description": "Added more features",
   "authors": ["开发者: TangciSC", "美术贡献: OMEGAU371"],
   "contact": {
-    "sources": "https://github.com/TangciSC/MoreScript"
+    "sources": "https://github.com/TangciSC/Theorem"
   },
   "license": "GPL-3.0",
-  "icon": "assets/morescript/icon.png",
+  "icon": "assets/theorem/icon.png",
   "environment": "*",
   "entrypoints": {
     "client": [
-      "com.morescript.client.MoreScriptClient"
+      "com.theorem.client.TheoremClient"
     ],
     "main": [
-      "com.morescript.MoreScript"
+      "com.theorem.Theorem"
     ]
   },
   "mixins": [
     {
-      "config": "morescript.client.mixins.json",
+      "config": "theorem.client.mixins.json",
       "environment": "client"
     }
   ],

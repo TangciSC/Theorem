@@ -17,7 +17,7 @@ use voxel_lib::voxelize;
 const ALL_VARIANTS: i32 = voxel_lib::VARIANT_ALL;
 /// 与 `voxel_lib::mesh_voxel::THIN_DEBUG_BIT` 一致（crate 内常量，集成测试里复写值）。
 const THIN_DEBUG_BIT: i32 = 1 << 30;
-/// 与 `MoreScriptConfig.voxelEps` 默认值一致。
+/// 与 `TheoremConfig.voxelEps` 默认值一致。
 const EPS: f32 = 0.001;
 /// `variant_core::HEADER_SIZE` / `BLOCK_STRIDE` 的镜像。
 const HEADER: usize = 12;

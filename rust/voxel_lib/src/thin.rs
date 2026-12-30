@@ -15,7 +15,7 @@
 //! <p>浮点边界：射线的起点故意放在表面内侧 `NORMAL_EPS`，量出来的 `t` 会比真实厚度
 //! 小一个 `NORMAL_EPS`。若直接写 `t < 1.0`，**正好 1 格厚**的墙会算成 0.999 → 误判为细。
 //! 故判定式是 `t < threshold × (1 - THIN_TOLERANCE_RATIO)`，把这一小段偏移和浮点噪声一起吃掉。
-//! 阈值本身可在游戏内配置页调（`morescript_thin_set_threshold`），默认 1.0。
+//! 阈值本身可在游戏内配置页调（`theorem_thin_set_threshold`），默认 1.0。
 //!
 //! <p><b>与绕序无关</b>：先在质心两侧各偏 `NORMAL_EPS` 做一次内点判定，
 //! 哪一侧在实体内就往哪一侧打射线。所以反绕序的 OBJ 也能测。
@@ -38,7 +38,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// 运行时阈值（f64 位模式；0 = 未设置，用 [`THIN_THRESHOLD`] 默认值）。
 ///
-/// <p>由 Java 侧配置页通过 `morescript_thin_set_threshold` 写入 —— 阈值是实验参数，
+/// <p>由 Java 侧配置页通过 `theorem_thin_set_threshold` 写入 —— 阈值是实验参数，
 /// 用户需要在游戏里直接调，不能编译期写死。
 static THRESHOLD_BITS: AtomicU64 = AtomicU64::new(0);
 

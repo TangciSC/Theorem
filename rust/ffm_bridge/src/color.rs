@@ -10,10 +10,10 @@
 //!
 //! | 调用 | 效果 |
 //! |---|---|
-//! | [`morescript_color_build_suffix_table`] | 覆盖全局索引（成功时） |
-//! | [`morescript_color_match_many`] | 只读全局索引；无索引 → `ERR_INVALID` |
-//! | [`morescript_color_save_index`] | 只读全局索引并序列化；无索引/层数不符 → 写 0 字节 |
-//! | [`morescript_color_load_index`] | 覆盖全局索引（校验通过时） |
+//! | [`theorem_color_build_suffix_table`] | 覆盖全局索引（成功时） |
+//! | [`theorem_color_match_many`] | 只读全局索引；无索引 → `ERR_INVALID` |
+//! | [`theorem_color_save_index`] | 只读全局索引并序列化；无索引/层数不符 → 写 0 字节 |
+//! | [`theorem_color_load_index`] | 覆盖全局索引（校验通过时） |
 //!
 //! ⚠️ **本状态属于 `ffm_bridge.dll` 自己**：`color_jni.dll` 里另有一份互不相通的索引。
 //! Java 侧一旦走 FFM 路径，就必须四个调用全部走 FFM；混用会出现
@@ -61,7 +61,7 @@ fn with_index<T>(f: impl FnOnce(Option<&ColorIndex>) -> T) -> T {
     }
 }
 
-/// [`morescript_color_save_index`] 的序列化长度公式（与 `color_lib` 的 `serialize` 布局一致）：
+/// [`theorem_color_save_index`] 的序列化长度公式（与 `color_lib` 的 `serialize` 布局一致）：
 /// `u32 magic | u32 version | u32 glass_count | u32 n | n × Point(28B) | n × KdNode(16B) | i32 root`
 /// = `16 + n*28 + n*16 + 4 = 20 + 44n`，其中 `n = 16^glass_count`。
 #[inline]
@@ -87,7 +87,7 @@ fn serialized_len(glass_count: usize) -> i64 {
 /// 与 JNI 的差异：JNI 是 `void`，任何失败都静默返回，调用方无从得知索引是否真的建好；
 /// 这里返回状态码供 Java 侧判定。**成功时才覆盖**全局索引，失败不破坏已有索引。
 #[no_mangle]
-pub extern "C" fn morescript_color_build_suffix_table(
+pub extern "C" fn theorem_color_build_suffix_table(
     layers: i32,
     glass_rgb: *const f32,
     glass_len: usize,
@@ -140,7 +140,7 @@ pub extern "C" fn morescript_color_build_suffix_table(
 /// 1. JNI 未建索引时静默返回、输出数组保持原值；这里返回 `ERR_INVALID`，调用方能发现漏调 `build`；
 /// 2. 两个输出缓冲的容量**先一起校验再写**，不会出现「combo 写了、dist 没写」的半写入。
 #[no_mangle]
-pub extern "C" fn morescript_color_match_many(
+pub extern "C" fn theorem_color_match_many(
     _layers: i32,
     n: i32,
     targets: *const f32,
@@ -215,7 +215,7 @@ pub extern "C" fn morescript_color_match_many(
 // 序列化 / 反序列化
 // ==================================================================
 
-/// [`morescript_color_save_index`] 需要的输出缓冲字节数。
+/// [`theorem_color_save_index`] 需要的输出缓冲字节数。
 ///
 /// 返回：当前全局索引的层数与 `layers` 相符时的序列化长度；否则 `0`
 /// （无索引 / 层数不符 —— 此时 `save_index` 会写出 0 字节，与 JNI 的「空数组」一致）。
@@ -224,7 +224,7 @@ pub extern "C" fn morescript_color_match_many(
 /// 与 JNI 的差异：JNI 只能先 `serialize()` 出完整字节数组再问长度（层数 6 时 44 MB）；
 /// 这里按固定布局直接算，O(1) 且不分配。
 #[no_mangle]
-pub extern "C" fn morescript_color_save_index_len(layers: i32) -> i64 {
+pub extern "C" fn theorem_color_save_index_len(layers: i32) -> i64 {
     let glass_count = layers - 1;
     if glass_count < 1 || glass_count > MAX_GLASS_LAYERS as i32 {
         return ERR_INVALID;
@@ -239,7 +239,7 @@ pub extern "C" fn morescript_color_save_index_len(layers: i32) -> i64 {
 
 /// 序列化全局索引（`NativeColorMimic.saveIndex`）。
 ///
-/// * `out`：`*mut i8`（Java `byte[]`），长度须 ≥ [`morescript_color_save_index_len`]；
+/// * `out`：`*mut i8`（Java `byte[]`），长度须 ≥ [`theorem_color_save_index_len`]；
 /// * 返回**写入的字节数**；无索引或 `index.glass_count + 1 != layers` 时返回 `0`
 ///   （JNI 版对应「返回长度 0 的 byte[]」，语义一致）。
 ///
@@ -248,7 +248,7 @@ pub extern "C" fn morescript_color_save_index_len(layers: i32) -> i64 {
 /// 与 JNI 的差异：JNI 自己 `new_byte_array` 返回给 JVM；这里写进调用方缓冲，
 /// 所有权完全在 Java 的 `Arena` 上。字节序列**逐位一致**（同为 little-endian 布局）。
 #[no_mangle]
-pub extern "C" fn morescript_color_save_index(
+pub extern "C" fn theorem_color_save_index(
     layers: i32,
     out: *mut i8,
     out_cap: usize,
@@ -286,7 +286,7 @@ pub extern "C" fn morescript_color_save_index(
 /// 无法区分）；这里 `0` 同样合并两种情形，但额外用 `ERR_NULL` 区分「指针为空」这种
 /// 编程错误。魔数/版本/完整性校验由 `color_lib::ColorIndex::load` 负责，与 JNI 同源。
 #[no_mangle]
-pub extern "C" fn morescript_color_load_index(
+pub extern "C" fn theorem_color_load_index(
     layers: i32,
     data: *const i8,
     data_len: usize,

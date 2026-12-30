@@ -3,7 +3,7 @@
 //! 全部为**纯透传**：参数即业务参数，直接转发给 `noise_lib`，
 //! 无数组解包/打包的胶水逻辑。
 //!
-//! 命名规范 `morescript_noise_<camelCase>`，与 Java 侧
+//! 命名规范 `theorem_noise_<camelCase>`，与 Java 侧
 //! `NoiseBinding` 的常量表一一对应（改名不会像 JNI 那样破坏链接，
 //! 但两侧仍需同步 —— 由 Java 侧的 `FfmStatus`/符号查找失败报错兜底）。
 
@@ -28,7 +28,7 @@ use crate::{ffi_guard, in_slice, write_out, ERR_NULL, ERR_PANIC};
 // ==================================================================
 
 #[no_mangle]
-pub extern "C" fn morescript_noise_perlin(x: f64, y: f64, z: f64, seed: i64) -> f64 {
+pub extern "C" fn theorem_noise_perlin(x: f64, y: f64, z: f64, seed: i64) -> f64 {
     ffi_guard!(f64::NAN, (perlin_noise(x, y, z, seed) + 1.0) * 0.5)
 }
 
@@ -37,17 +37,17 @@ pub extern "C" fn morescript_noise_perlin(x: f64, y: f64, z: f64, seed: i64) -> 
 /// 注意 `simplex_noise` 返回 **f32**（其余噪声函数返回 f64），
 /// 需显式 `as f64` —— JNI 版同样有 `as jdouble`，漏掉会编译不过。
 #[no_mangle]
-pub extern "C" fn morescript_noise_simplex(x: f64, y: f64, z: f64, seed: i64) -> f64 {
+pub extern "C" fn theorem_noise_simplex(x: f64, y: f64, z: f64, seed: i64) -> f64 {
     ffi_guard!(f64::NAN, simplex_noise(x, y, z, seed).mul_add(0.5, 0.5) as f64)
 }
 
 #[no_mangle]
-pub extern "C" fn morescript_noise_white(x: f64, y: f64, z: f64, seed: i64) -> f64 {
+pub extern "C" fn theorem_noise_white(x: f64, y: f64, z: f64, seed: i64) -> f64 {
     ffi_guard!(f64::NAN, white_noise(x, y, z, seed))
 }
 
 #[no_mangle]
-pub extern "C" fn morescript_noise_worley(
+pub extern "C" fn theorem_noise_worley(
     x: f64, y: f64, z: f64, seed: i64,
     freq: f64, w1: f64, w2: f64, w3: f64, jitter: f64,
 ) -> f64 {
@@ -55,14 +55,14 @@ pub extern "C" fn morescript_noise_worley(
 }
 
 #[no_mangle]
-pub extern "C" fn morescript_noise_voronoi_edge(
+pub extern "C" fn theorem_noise_voronoi_edge(
     x: f64, y: f64, z: f64, seed: i64, jitter: f64,
 ) -> f64 {
     ffi_guard!(f64::NAN, voronoi_edge(x, y, z, seed, jitter))
 }
 
 #[no_mangle]
-pub extern "C" fn morescript_noise_gabor(
+pub extern "C" fn theorem_noise_gabor(
     x: f64, y: f64, z: f64, seed: i64,
     freq: f64, aniso: f64, dir: f64, kernel_width: f64,
 ) -> f64 {
@@ -70,7 +70,7 @@ pub extern "C" fn morescript_noise_gabor(
 }
 
 #[no_mangle]
-pub extern "C" fn morescript_noise_wavelet(
+pub extern "C" fn theorem_noise_wavelet(
     x: f64, y: f64, z: f64, seed: i64,
     octaves: i32, persistence: f64, lacunarity: f64,
 ) -> f64 {
@@ -78,14 +78,14 @@ pub extern "C" fn morescript_noise_wavelet(
 }
 
 #[no_mangle]
-pub extern "C" fn morescript_noise_blue(
+pub extern "C" fn theorem_noise_blue(
     x: f64, y: f64, z: f64, seed: i64, radius: f64,
 ) -> f64 {
     ffi_guard!(f64::NAN, blue_noise(x, y, z, seed, radius))
 }
 
 #[no_mangle]
-pub extern "C" fn morescript_noise_lattice(
+pub extern "C" fn theorem_noise_lattice(
     x: f64, y: f64, z: f64, seed: i64,
     cell_size: f64, k_radius: f64, k_count: i32,
 ) -> f64 {
@@ -93,7 +93,7 @@ pub extern "C" fn morescript_noise_lattice(
 }
 
 #[no_mangle]
-pub extern "C" fn morescript_noise_phasor(
+pub extern "C" fn theorem_noise_phasor(
     x: f64, y: f64, z: f64, seed: i64,
     count: i32, freq: f64, aniso: f64, spiral: f64,
 ) -> f64 {
@@ -101,14 +101,14 @@ pub extern "C" fn morescript_noise_phasor(
 }
 
 #[no_mangle]
-pub extern "C" fn morescript_noise_pink(
+pub extern "C" fn theorem_noise_pink(
     x: f64, y: f64, z: f64, seed: i64, beta: f64,
 ) -> f64 {
     ffi_guard!(f64::NAN, pink_noise(x, y, z, seed, beta))
 }
 
 #[no_mangle]
-pub extern "C" fn morescript_noise_fbm(
+pub extern "C" fn theorem_noise_fbm(
     x: f64, y: f64, z: f64, seed: i64,
     noise_type: i32, octaves: i32, persistence: f64, lacunarity: f64, style: i32,
 ) -> f64 {
@@ -117,7 +117,7 @@ pub extern "C" fn morescript_noise_fbm(
 }
 
 #[no_mangle]
-pub extern "C" fn morescript_noise_domain_warp(
+pub extern "C" fn theorem_noise_domain_warp(
     x: f64, y: f64, z: f64, seed: i64,
     noise_type: i32, freq: f64, strength: f64,
 ) -> f64 {
@@ -130,13 +130,13 @@ pub extern "C" fn morescript_noise_domain_warp(
 
 /// 输出长度（3 个 f64）。Java 侧据此分配缓冲。
 #[no_mangle]
-pub extern "C" fn morescript_noise_curl_len() -> i64 {
+pub extern "C" fn theorem_noise_curl_len() -> i64 {
     3
 }
 
 /// Curl 噪声：把三分量写进 `out`（长度须 ≥ 3）。返回写入个数（3）或错误码。
 #[no_mangle]
-pub extern "C" fn morescript_noise_curl(
+pub extern "C" fn theorem_noise_curl(
     x: f64, y: f64, z: f64, seed: i64,
     noise_type: i32, freq: f64,
     out: *mut f64, out_cap: usize,
@@ -155,14 +155,14 @@ pub extern "C" fn morescript_noise_curl(
 
 /// 预览批量输出长度 = `size * size`。
 #[no_mangle]
-pub extern "C" fn morescript_noise_preview_len(size: i32) -> i64 {
+pub extern "C" fn theorem_noise_preview_len(size: i32) -> i64 {
     let s = size.max(1) as i64;
     s * s
 }
 
 /// 节点图预览批量计算。`params` 可为空（`params_len == 0`）。
 #[no_mangle]
-pub extern "C" fn morescript_noise_preview(
+pub extern "C" fn theorem_noise_preview(
     kind: i32,
     params: *const f64, params_len: usize,
     size: i32,
@@ -184,7 +184,7 @@ pub extern "C" fn morescript_noise_preview(
 /// 传错会让兜底分支静默渲染成白噪声，故显式拒绝。
 /// `params` 不可为空（缺失即报错，而非用默认参数静默出图）。
 #[no_mangle]
-pub extern "C" fn morescript_noise_flow_field(
+pub extern "C" fn theorem_noise_flow_field(
     kind: i32,
     params: *const f64, params_len: usize,
     size: i32,

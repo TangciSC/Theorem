@@ -1,4 +1,4 @@
-//! 运行时阈值（`morescript_thin_set_threshold` 的 Rust 侧对应物）行为验证。
+//! 运行时阈值（`theorem_thin_set_threshold` 的 Rust 侧对应物）行为验证。
 //!
 //! 场景：一块 **15/16 = 0.9375 格**厚的薄板。
 //! - 阈值 1.0（默认，用户定义「<1 格」）→ 必须判薄；

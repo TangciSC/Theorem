@@ -23,7 +23,7 @@
 use voxel_lib::voxelize;
 
 const HEADER_SIZE: usize = 12;
-/// 与 `MoreScriptConfig.voxelEps` 默认值一致。
+/// 与 `TheoremConfig.voxelEps` 默认值一致。
 const EPS: f32 = 0.001;
 const ALL_VARIANTS: i32 = voxel_lib::VARIANT_ALL;
 /// 只开活板门：平票结构与 ALL 不同（实测能触发不同数量的深轮格）。
