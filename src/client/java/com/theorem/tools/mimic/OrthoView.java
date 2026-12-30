@@ -5,6 +5,7 @@ import com.moulberry.axiom.editor.EditorUI;
 import com.moulberry.axiom.tools.Tool;
 import com.moulberry.axiom.RayCaster;
 import com.mojang.blaze3d.platform.InputConstants;
+import com.theorem.ortho.OrthoSelectionRender;
 import com.theorem.ui.SdlCompat;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.Options;
@@ -21,8 +22,14 @@ import org.lwjgl.sdl.SDLMouse;
  * 正交视图(最终架构):玩家飞临画板前的正交查看/绘制视图。
  *
  * 设计要点(综合研究结论):
- * - 玩家实体 = 画板锚点 − 视图方向×距离(画板前/上方,画板恒投影屏幕中心,对称正交即可);
+ * - 玩家眼睛 = 画板锚点(玩家实体停在锚点处),画板恒投影屏幕中心;
+ *   正交投影对沿视线的平移不敏感,相机与玩家重合可让区块加载/雾/光照/实体都以
+ *   正在观察的区域为中心(旧实现把玩家顶到画板后方,远离加载中心且易被推向 512 格外)。
  *   朝向强制为视图朝向(与渲染注入一致),退出恢复进入前朝向并保留最后位置。
+ * - 深度范围关于相机对称(身后/身前各 DEPTH_HALF 格),因此斜向俯视时落在锚点平面
+ *   后方的前景几何(屏幕下方的地面)不会被近平面裁掉。
+ * - 「仅正交渲染」由 Axiom 选区盒在世界坐标下决定：见 OrthoSelectionRender
+ *   （Sodium 剔除/网格层裁剪，仅正交激活时生效；不再使用沿视线的深度切片）。
  * - 旋转注入 rotationXYZ(pitch, yaw−π, 0) 与 MC 相机约定同构;输入方向(WASD/轨道旋转)
  *   由同一 yaw/pitch 解析解生成,无任何特判。
  * - 轨道旋转:中键拖拽 = 偏航绕世界 Z + 俯仰绕相机 X,俯仰钳制 ±90°
@@ -42,7 +49,12 @@ public final class OrthoView {
         NORMAL, XY, YZ, ZX
     }
 
-    private static boolean active;
+    /**
+     * 正交是否激活。Sodium 的异步剔除线程（{@code OcclusionCuller.findVisible}）会读取本值；
+     * 必须 volatile，保证进入/退出正交后工作线程能立即看到新状态（否则会继续按透视遮挡图剔除，
+     * 表现为斜向正交时相机身后/边缘的分区被阶梯状切掉）。
+     */
+    private static volatile boolean active;
     /** 目标视图朝向(自由轨道旋转 / 轴视图预设)。 */
     private static float yaw;
     private static float pitch;
@@ -68,6 +80,8 @@ public final class OrthoView {
     /** 进入正交时的玩家朝向(退出恢复)。 */
     private static float savedYaw;
     private static float savedPitch;
+    /** 进入正交前的玩家位置(退出时若找不到安全落点则回退到此)。 */
+    private static Vec3 savedPos;
     /** 进入正交时的玩家 yaw(ZX 俯视屏幕上方基准)。 */
     private static float enterYaw;
     private static EditorMovementControls savedControls;
@@ -83,6 +97,8 @@ public final class OrthoView {
     private static final float SMOOTH = 0.25f;
     /** 轴视图高亮容差(度)。 */
     private static final float AXIS_EPS = 2f;
+    /** “聚焦”适配选区时四周保留的余量（1.10 = 选区外接盒四周各留约 5%）。 */
+    private static final double FOCUS_MARGIN = 1.10;
 
     private static float lastMouseX, lastMouseY;
     private static boolean mouseInited;
@@ -116,6 +132,15 @@ public final class OrthoView {
         distance = Math.max(MIN_DISTANCE, Math.min(MAX_DISTANCE, d));
     }
 
+    /**
+     * Gizmo 尺寸/命中盒的距离基准(仅用于 Axiom 的 getDistanceMultiplier)。
+     * 相机移到锚点后若直接用真实相机位置,靠近锚点的 Gizmo 距离≈0 会被缩到最小尺寸;
+     * 这里保持旧的有效"相机"位置(锚点沿视线后退一个缩放量),使 Gizmo 屏幕尺寸与之前一致。
+     */
+    public static Vec3 getGizmoSizeBase() {
+        return center.subtract(viewDir(frameYaw, framePitch).scale(Math.max(frameDistance, 20f)));
+    }
+
     /** 视口中心更新(画板移动后同步,预留 API)。 */
     public static void setCenter(Vec3 c) {
         if (c != null) center = c;
@@ -143,6 +168,10 @@ public final class OrthoView {
             enterOrtho();
         }
         active = true;
+        if (firstEnter) {
+            // 正交选区渲染：进入正交时若“仅正交渲染”已启用，立即应用当前 Axiom 选区
+            OrthoSelectionRender.onOrthoChanged(true);
+        }
         float[] t = axisViewTarget(axis, sign);
         setView(t[0], t[1]);
         if (firstEnter) {
@@ -150,11 +179,78 @@ public final class OrthoView {
         }
     }
 
+    /**
+     * “聚焦”动作：把正交视图居中到当前 Axiom 选区的外接盒，并按当前朝向把视图缩放到刚好容纳选区
+     * （四周保留少量余量）。
+     *
+     * <ul>
+     *   <li>已在正交视图：保持当前目标朝向，直接移动锚点并缩放到选区；</li>
+     *   <li>尚未进入正交：以玩家当前视角进入正交，再居中并缩放到选区；</li>
+     *   <li>无选区、玩家/世界无效或配置未开启正交渲染：不做任何修改。</li>
+     * </ul>
+     *
+     * <p>由 UI 通过 {@code Minecraft.execute} 排队到主线程执行，避免在 ImGui 绘制回调中切换 Screen。
+     */
+    public static void focusSelection() {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.player == null || mc.level == null) return;
+        if (!com.theorem.ide.TheoremConfig.isOrthoRenderEnabled()) return;
+        OrthoSelectionRender.ClipBox box = OrthoSelectionRender.readSelectionBox();
+        if (box == null) return;
+
+        // Axiom 选区盒为闭区间方块坐标 → 连续世界坐标的外接盒为 [min, max + 1]。
+        double minX = box.minX(), minY = box.minY(), minZ = box.minZ();
+        double maxX = box.maxX() + 1.0, maxY = box.maxY() + 1.0, maxZ = box.maxZ() + 1.0;
+        double cx = (minX + maxX) * 0.5;
+        double cy = (minY + maxY) * 0.5;
+        double cz = (minZ + maxZ) * 0.5;
+        double hx = (maxX - minX) * 0.5;
+        double hy = (maxY - minY) * 0.5;
+        double hz = (maxZ - minZ) * 0.5;
+
+        float targetYaw = active ? yaw : mc.player.getYRot();
+        float targetPitch = active ? pitch : mc.player.getXRot();
+        targetPitch = Math.max(-PITCH_LIMIT, Math.min(PITCH_LIMIT, targetPitch));
+
+        // 正交视口：半高 = distance，半宽 = distance * aspect。把 AABB 八个角点投影到屏幕右/上轴，
+        // 取绝对值和得到任意朝向下恰好容纳外接盒所需的半宽/半高。
+        float aspect = mc.getWindow().getWidth()
+            / (float) Math.max(1, mc.getWindow().getHeight());
+        Vec3 right = screenRight(targetYaw);
+        Vec3 up = screenUp(targetYaw, targetPitch);
+        double halfRight = hx * Math.abs(right.x) + hy * Math.abs(right.y) + hz * Math.abs(right.z);
+        double halfUp = hx * Math.abs(up.x) + hy * Math.abs(up.y) + hz * Math.abs(up.z);
+        double needed = Math.max(halfUp, halfRight / Math.max(1.0E-4, aspect)) * FOCUS_MARGIN;
+        float fit = (float) Math.ceil(Math.max(MIN_DISTANCE, Math.min(MAX_DISTANCE, needed)) * 2.0) / 2.0f;
+        if (fit > MAX_DISTANCE) fit = MAX_DISTANCE;
+
+        if (!active) {
+            enterOrtho();
+            active = true;
+            OrthoSelectionRender.onOrthoChanged(true);
+        }
+
+        // 聚焦是离散动作：锚点、目标朝向与投影快照一次到位，不做平滑过渡，确保取景立即吻合。
+        center = new Vec3(cx, cy, cz);
+        yaw = targetYaw;
+        pitch = targetPitch;
+        renderYaw = targetYaw;
+        renderPitch = targetPitch;
+        frameYaw = targetYaw;
+        framePitch = targetPitch;
+        distance = fit;
+        renderDistance = fit;
+        frameDistance = fit;
+        mouseInited = false;
+        applyPlayerState(mc, mc.player);
+    }
+
     /** 首次进入正交的初始化:保存玩家朝向/输入控制,取画板锚点,打开控制界面。 */
     private static void enterOrtho() {
         Minecraft mc = Minecraft.getInstance();
         savedYaw = mc.player.getYRot();
         savedPitch = mc.player.getXRot();
+        savedPos = mc.player.position();
         enterYaw = mc.player.getYRot();
         savedControls = EditorUI.movementControls;
         EditorUI.movementControls = EditorMovementControls.none();
@@ -245,9 +341,14 @@ public final class OrthoView {
     public static void deactivate() {
         if (!active) return;
         active = false;
+        // 正交选区渲染：清除裁剪并让受影响的边界分区按正常规则重建
+        OrthoSelectionRender.onOrthoChanged(false);
         Minecraft mc = Minecraft.getInstance();
         Player player = mc.player;
         if (player != null) {
+            if (mc.level != null) {
+                relocateToSafeExit(mc, player);
+            }
             player.setYRot(savedYaw);
             player.setXRot(savedPitch);
         }
@@ -257,6 +358,33 @@ public final class OrthoView {
         savedControls = null;
         SodiumCompat.apply(false);   // 恢复 Sodium face culling 用户设置
         OrthoViewScreen.closeIfOpen();
+    }
+
+    /**
+     * 退出正交时玩家可能停在锚点方块内部(正交期间玩家眼睛=锚点,锚点通常是方块中心)。
+     * 若脚部或头部所在方块有碰撞形状,向上寻找最近的容身空间(最多 64 格);
+     * 找不到则回退到进入正交前的位置,避免退出编辑后卡在方块里窒息。
+     */
+    private static void relocateToSafeExit(Minecraft mc, Player player) {
+        Vec3 pos = player.position();
+        double eye = player.getEyeHeight();
+        for (int dy = 0; dy <= 64; dy++) {
+            Vec3 candidate = pos.add(0.0, dy, 0.0);
+            if (isFreeAt(mc, candidate) && isFreeAt(mc, candidate.add(0.0, eye, 0.0))) {
+                if (dy > 0) {
+                    player.setPos(candidate.x, candidate.y, candidate.z);
+                }
+                return;
+            }
+        }
+        if (savedPos != null) {
+            player.setPos(savedPos.x, savedPos.y, savedPos.z);
+        }
+    }
+
+    private static boolean isFreeAt(Minecraft mc, Vec3 p) {
+        BlockPos bp = BlockPos.containing(p);
+        return mc.level.getBlockState(bp).getCollisionShape(mc.level, bp).isEmpty();
     }
 
     /** 初始视口中心:准星指向方块,未命中则玩家前方 10 格。 */
@@ -293,6 +421,8 @@ public final class OrthoView {
             deactivate();
             return;
         }
+        // 正交选区渲染：跟踪 Axiom 选区变化（防抖后应用；选区清空时自动关闭）
+        OrthoSelectionRender.onOrthoFrame();
 
         // 快照本帧画面实际朝向/距离(渲染注入在 renderWorld 中、平滑推进之前取值)
         frameYaw = renderYaw;
@@ -305,11 +435,15 @@ public final class OrthoView {
         applyPlayerState(mc, player);
     }
 
-    /** 强制玩家位置/朝向到画板前(与渲染同帧快照一致;进入首帧与每帧共用)。 */
+    /**
+     * 强制玩家位置/朝向:玩家眼睛 = 画板锚点(相机位于锚点)。
+     * 正交投影对沿视线的平移不敏感,因此把玩家放在锚点不会改变画面,但能让
+     * 区块加载/雾/光照/实体都以观察区为中心;也不再需要旧实现的 clampToAir 后推。
+     * (正交视图在 Axiom 编辑器中由旁观模式使用;玩家眼睛与锚点重合。)
+     */
     private static void applyPlayerState(Minecraft mc, Player player) {
-        Vec3 dir = viewDir(frameYaw, framePitch);
-        Vec3 pos = clampToAir(mc, center.subtract(dir.scale(frameDistance)), dir);
-        player.setPos(pos.x, pos.y, pos.z);
+        double eyeHeight = player.getEyeHeight();
+        player.setPos(center.x, center.y - eyeHeight, center.z);
         player.setDeltaMovement(Vec3.ZERO);
         player.setYRot(frameYaw);
         player.setXRot(framePitch);
@@ -348,14 +482,16 @@ public final class OrthoView {
      * 与 applyPlayerState 放置相机、raycastBlock 生成射线使用同一帧快照,保证画面与命中一致。
      */
     public static Matrix4f createRenderOrthoMatrix() {
+        // 深度固定为相机前后各 DEPTH_HALF 格（对称）。选区裁剪由 OrthoSelectionRender
+        // 在 Sodium 剔除/网格层按世界坐标选区盒完成，不再收窄深度范围。
         return OrthoCameraCore.createOrthoMatrix(frameDistance, 0f);
     }
 
     /**
-     * 剔除用正交矩阵:尺寸为渲染盒的 CULL_PADDING 倍。
+     * 剔除用正交矩阵:尺寸为渲染盒的 CULL_PADDING 倍,深度始终取完整范围(±DEPTH_HALF)。
      * Camera.update() 内取剔除矩阵时本帧 frameDistance 尚未刷新(只能拿到上一帧快照),
      * 余量用于覆盖平滑插值造成的尺寸差与旋转差,避免缩放动画中边缘区块被误剔除;
-     * 深度参数经同一工厂方法生成,与渲染矩阵逐项一致。
+     * 剔除深度始终为完整范围,与渲染矩阵深度一致;选区裁剪在渲染列表/网格层单独处理。
      */
     public static Matrix4f createCullOrthoMatrix() {
         Minecraft mc = Minecraft.getInstance();
@@ -449,6 +585,50 @@ public final class OrthoView {
     // ==================== 平行射线(与画面一致的正交命中) ====================
 
     /**
+     * 本帧正交视图前向(世界坐标)。用于 Axiom 工具桥:正交下所有像素的视线方向相同。
+     * 使用与渲染相同的帧快照 (frameYaw/framePitch),保证与画面同帧。
+     */
+    public static Vec3 getViewDirection() {
+        return viewDir(frameYaw, framePitch);
+    }
+
+    /**
+     * 当前鼠标对应的正交射线起点(锚点平面屏幕偏移 + 近切面/拾取平面深度)。
+     * 正交射线 = {@code getRayOrigin() + getViewDirection() * t}:
+     * Axiom 的射线模型是"眼睛 + 方向"的透视模型,桥接时把"眼睛"替换成本起点,
+     * 方向替换为 {@link #getViewDirection()},即得到与画面一致的平行射线。
+     */
+    public static Vec3 getRayOrigin() {
+        return rayOrigin(mouseX, mouseY);
+    }
+
+    /**
+     * 指定鼠标逻辑坐标(0..scaledWidth/Height)的正交射线起点。
+     * 与 {@link #raycastBlock(boolean, boolean, boolean)} 的起点计算完全同源。
+     */
+    public static Vec3 rayOrigin(float mx, float my) {
+        Minecraft mc = Minecraft.getInstance();
+        // 视图旋转(与本帧画面渲染注入完全一致:平滑推进前的快照朝向)
+        Quaternionf q = new Quaternionf().rotationXYZ(
+            framePitch * 0.017453292F, frameYaw * 0.017453292F - (float) Math.PI, 0f);
+        float winW = mc.getWindow().getGuiScaledWidth();
+        float winH = mc.getWindow().getGuiScaledHeight();
+        float nx = winW > 0 ? (float) (2.0 * mx / winW - 1.0) : 0f;
+        float ny = winH > 0 ? (float) (1.0 - 2.0 * my / winH) : 0f;
+        float w = frameDistance * mc.getWindow().getWidth()
+            / Math.max(1, mc.getWindow().getHeight());
+        Vector3f p = new Vector3f(nx * w, ny * frameDistance, 0f);
+        p.rotate(q.conjugate(new Quaternionf()));
+        // 与投影同源的像素射线:过锚点 + 屏幕平面偏移,并从锚点后方 PICK 格处起射
+        // (默认 64,随缩放增大,上限 384),这样屏幕下方的近处前景可拾取,
+        // 又不会让 Axiom 工具的"眼睛"离命中点过远(避免其距离假设失效)。
+        // 「仅正交渲染」启用时,射线会在 RayCaster 桥接层进一步裁剪到选区盒(见 OrthoSelectionRender)。
+        Vec3 dir = viewDir(frameYaw, framePitch);
+        float pickBack = Math.max(64f, Math.min(384f, frameDistance * 2.5f));
+        return center.add(p.x, p.y, p.z).subtract(dir.scale(pickBack));
+    }
+
+    /**
      * 正交激活时的方块命中(平行射线,与画面完全一致):
      * Axiom 的 EditorUI 反投影是透视专用,正交矩阵下退化,故自建射线:
      * 原点 = 相机位置 + 屏幕平面偏移(R⁻¹·(nx·w, ny·h, 0)),方向 = 视图方向。
@@ -456,46 +636,29 @@ public final class OrthoView {
      * 屏幕中心即画板。未激活回退 Axiom 透视射线。
      */
     public static RayCaster.RaycastResult raycastBlock() {
+        return raycastBlock(false, true, Tool.defaultIncludeFluids());
+    }
+
+    /**
+     * 平行射线命中的参数化版本(与 Axiom {@code Tool.raycastBlock(boolean,boolean,boolean)}
+     * 的参数语义一致,供全工具兼容桥复用)。
+     *
+     * @param includeSelection 是否包含 Axiom 选区命中
+     * @param includeNonSolid  是否包含非实心方块
+     * @param includeFluids    是否包含流体
+     */
+    public static RayCaster.RaycastResult raycastBlock(boolean includeSelection, boolean includeNonSolid, boolean includeFluids) {
         Minecraft mc = Minecraft.getInstance();
         if (!active || mc.player == null || mc.level == null) {
-            return Tool.raycastBlock();
+            return Tool.raycastBlock(includeSelection, includeNonSolid, includeFluids);
         }
         try {
-            Vec3 camPos = mc.gameRenderer.mainCamera().position();
-            // 视图旋转(与本帧画面渲染注入完全一致:平滑推进前的快照朝向)
-            Quaternionf q = new Quaternionf().rotationXYZ(
-                framePitch * 0.017453292F, frameYaw * 0.017453292F - (float) java.lang.Math.PI, 0f);
-            // 鼠标逻辑坐标 → NDC(与 OrthoViewScreen 提供的坐标同系;缩放因子在
-            // 逻辑→物理→NDC 换算中抵消,NDC = 2·mouse/scaled − 1)
-            float winW = mc.getWindow().getGuiScaledWidth();
-            float winH = mc.getWindow().getGuiScaledHeight();
-            float nx = winW > 0 ? (float) (2.0 * mouseX / winW - 1.0) : 0f;
-            float ny = winH > 0 ? (float) (1.0 - 2.0 * mouseY / winH) : 0f;
-            // 正交半宽高(渲染矩阵同款,用帧快照距离保证与画面同帧)
-            float w = frameDistance * mc.getWindow().getWidth()
-                / Math.max(1, mc.getWindow().getHeight());
-            // 平行射线:原点 = 相机位置 + 屏幕平面偏移,方向 = 视图方向
-            Vector3f p = new Vector3f(nx * w, ny * frameDistance, 0f);
-            p.rotate(q.conjugate(new Quaternionf()));
-            Vec3 origin = camPos.add(p.x, p.y, p.z);
-            Vec3 dir = viewDir(frameYaw, framePitch);
-            return RayCaster.raycast(mc.level, origin, dir, false, Tool.defaultIncludeFluids(), true);
+            return RayCaster.raycast(mc.level, getRayOrigin(), getViewDirection(),
+                includeSelection, includeFluids, includeNonSolid);
         } catch (Throwable t) {
             System.err.println("[Theorem] OrthoView.raycastBlock failed: " + t);
             return null;
         }
-    }
-
-    /**
-     * 防卡方块:若 pos 位于非空气方块内(如画板是实心结构,玩家位置落入其内部,
-     * 内部面已被区块烘焙剔除),沿 -dir(远离画板方向)逐格外推至空气,上限 MAX_DISTANCE 格。
-     */
-    private static Vec3 clampToAir(Minecraft mc, Vec3 pos, Vec3 dir) {
-        int guard = 0;
-        while (guard++ < (int) MAX_DISTANCE && !mc.level.getBlockState(BlockPos.containing(pos)).isAir()) {
-            pos = pos.subtract(dir.scale(1.0));
-        }
-        return pos;
     }
 
     // ==================== 视图几何(输入与渲染共用同一 yaw/pitch) ====================

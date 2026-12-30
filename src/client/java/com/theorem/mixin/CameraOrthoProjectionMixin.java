@@ -73,15 +73,24 @@ public abstract class CameraOrthoProjectionMixin {
      *
      * <p>{@code createProjectionMatrixForCulling()} 是 private、无参、无字段依赖，
      * 返回一个 {@code new Matrix4f()} 后直接 {@code perspective(...)}，全仓唯一调用者
-     * 就是 {@code Camera.java:106}。因此在 {@code RETURN} 处替换返回值即可整条链路生效
+     * 就是 {@code Camera.update()}。因此在 {@code HEAD} 处直接返回正交矩阵即可整条链路生效
      * （{@code Camera → Frustum → cameraState.cullFrustum → LevelExtractor → SectionOcclusionGraph}）。
+     *
+     * <p><b>为什么必须在 HEAD 而不是 RETURN</b>：Sodium 也在这个方法上注入 RETURN
+     * （{@code CameraMixin.editMatrix}，用于处理传送门/反胃旋转）。同一 RETURN 点上的多个回调
+     * 按 Mixin 应用顺序串联；若排在它之后，它一旦通过返回值短路（例如存在屏幕旋转效果），
+     * 后面的 RETURN 回调就得不到执行机会。实机对比中曾出现剔除矩阵仍是透视矩阵
+     * （{@code m22=-1.0000244, m32=-0.0500012}）的情况，此时正交视图里相机身后（屏幕下半）
+     * 的分区会被整块剔除，呈沿分区边界的阶梯状缺失。在 HEAD 直接取消原方法并返回正交矩阵，
+     * 可彻底避开同点上的其它模组回调。</p>
      *
      * <p>{@code Frustum} 内部是纯 {@code FrustumIntersection} 平面半空间测试
      * （{@code Frustum.java:76-79}），<b>不假设透视</b>，可直接吃正交矩阵。
      */
-    @Inject(method = "createProjectionMatrixForCulling", at = @At("RETURN"), cancellable = true)
+    @Inject(method = "createProjectionMatrixForCulling", at = @At("HEAD"), cancellable = true)
     private void theorem$orthoCullProjection(CallbackInfoReturnable<Matrix4f> cir) {
-        if (!OrthoView.isActive()) return;
-        cir.setReturnValue(OrthoView.createCullOrthoMatrix());
+        if (OrthoView.isActive()) {
+            cir.setReturnValue(OrthoView.createCullOrthoMatrix());
+        }
     }
 }

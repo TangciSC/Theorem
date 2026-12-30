@@ -64,6 +64,11 @@ dependencies {
                                  include: "**/Axiom-${project.axiom_version}-*.jar")
     clientCompileOnly remappedAxiom
     clientCompileOnly files("libs/axiomclientapi.jar")
+
+    // Sodium（编译期仅用于正交选区渲染的 Mixin 类型；运行时不硬依赖）。
+    // 对应文件放在 run/mods/sodium-fabric-<版本>.jar；未安装 Sodium 时相关 Mixin 不生效，
+    // “仅正交渲染”按钮会显示为不可用（需要 Sodium）。
+    compileOnly files("run/mods/sodium-fabric-${project.sodium_version}.jar")
 }
 
 processResources {

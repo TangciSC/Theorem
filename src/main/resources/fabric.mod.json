@@ -23,6 +23,10 @@
     {
       "config": "theorem.client.mixins.json",
       "environment": "client"
+    },
+    {
+      "config": "theorem.sodium.mixins.json",
+      "environment": "client"
     }
   ],
   "depends": {

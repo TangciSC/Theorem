@@ -1,0 +1,15 @@
+{
+  "required": false,
+  "package": "com.theorem.mixin",
+  "compatibilityLevel": "JAVA_25",
+  "client": [
+    "SodiumOcclusionCullerMixin",
+    "SodiumRenderSectionManagerMixin",
+    "SodiumVisibleChunkCollectorMixin",
+    "SodiumMeshingTaskMixin",
+    "SodiumBlockRenderContextMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

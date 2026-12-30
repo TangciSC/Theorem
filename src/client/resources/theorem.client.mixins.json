@@ -21,7 +21,22 @@
     "WorldBorderMixin",
     "MouseGizmoMixin",
     "AxiomGizmoMixin",
-    "BlueprintPlaceMixin"
+    "BlueprintPlaceMixin",
+    "EntityEyePositionMixin",
+    "AxiomToolMixin",
+    "AxiomEditorInputMixin",
+    "AxiomMouseHandledByMixin",
+    "AxiomKeybindMixin",
+    "AxiomWorldRenderScopeMixin",
+    "AxiomUserActionScopeMixin",
+    "AxiomToolManagerScopeMixin",
+    "AxiomGizmoScaleMixin",
+    "AxiomRayCasterOrthoMixin",
+    "AxiomGizmoDragMixin",
+    "BoxSelectOrthoRenderButtonMixin",
+    "MagicSelectOrthoRenderButtonMixin",
+    "LassoSelectOrthoRenderButtonMixin",
+    "FreehandSelectOrthoRenderButtonMixin"
   ],
   "injectors": {
     "defaultRequire": 1
