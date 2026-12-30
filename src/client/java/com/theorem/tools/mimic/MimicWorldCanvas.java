@@ -732,7 +732,9 @@ public final class MimicWorldCanvas {
             RenderHelper.pushModelViewMatrix(mat);
             try {
                 AxiomRenderer.renderPipeline(AxiomRenderPipelines.POSITION_COLOR_WITHOUT_WRITE_DEPTH,
-                    mc.gameRenderer.mainRenderTarget(), List.of(new AxiomDraw(traceBuffer, mat, null, null)));
+                    mc.gameRenderer.mainRenderTarget(),
+                    // Axiom 6.2.1 的 renderPipeline(List) 会 removeIf 清理无效缓冲，传入的列表必须可变。
+                    new ArrayList<>(List.of(new AxiomDraw(traceBuffer, mat, null))));
             } finally {
                 RenderHelper.popModelViewStack();
             }

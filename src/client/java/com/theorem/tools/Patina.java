@@ -1400,7 +1400,7 @@ public class Patina implements Tool {
             key = 31 * key + colorMode.hashCode();
             key = 31 * key + stopsHash();
         }
-        key = 31 * key + buf.size();
+        key = 31 * key + Long.hashCode(buf.size());
         key = 31 * key + mn.hashCode();
         key = 31 * key + mx.hashCode();
         if (key == previewKey) return;

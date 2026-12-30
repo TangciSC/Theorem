@@ -14,6 +14,7 @@ import java.util.concurrent.Executors;
 import com.moulberry.axiom.blueprint.BlueprintHeader;
 import com.moulberry.axiom.blueprint.BlueprintIo;
 import com.moulberry.axiom.utils.DynamicTextureSupplier;
+import com.moulberry.axiom.utils.AutoCleaningDynamicTexture;
 import com.theorem.i18n.I18n;
 import com.theorem.ide.TheoremConfig;
 import com.theorem.ide.SplitterBar;
@@ -162,7 +163,7 @@ public class AssemblageWindow {
         DynamicTextureSupplier sup = suppliers.get(name);
         if (sup == null) return;
         try {
-            DynamicTexture tex = sup.get();
+            AutoCleaningDynamicTexture tex = sup.get();
             tex.upload();
             // 26.2：纹理后端改为 GpuTexture/GpuTextureView，无 int GL 名。
             // 必须交给 Axiom 的 ImGui 后端注册拿到它分配的 ID（原先填 hashCode() 是错的，

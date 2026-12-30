@@ -778,7 +778,7 @@ public class Assemblage implements Tool {
         hitFace = null;
         if (bp != null && anchor != null) {
             var region = bp.blockRegion();
-            Vec3 renderPos = anchor.subtract(Vec3.atCenterOf(region.getCenter()));
+            Vec3 renderPos = anchor.subtract(Vec3.atCenterOf(region.center()));
             // 实心渲染: alpha 1.0 / 1.0, 单位旋转
             region.render(ctx, renderPos, IDENTITY_QUAT, 1.0f, 1.0f);
 
