@@ -1,8 +1,8 @@
 package com.morescript.api.noise.basic;
 
 import com.morescript.api.noise.NoiseUtil;
-import com.morescript.api.noise.ffi.NativeLibLoader;
-import com.morescript.api.noise.ffi.NativeNoise;
+import com.morescript.jni.NativeLibLoader;
+import com.morescript.jni.NativeNoise;
 import org.luaj.vm2.Globals;
 import org.luaj.vm2.LuaError;
 import org.luaj.vm2.LuaValue;
@@ -20,7 +20,7 @@ public class BasicNoiseApi {
         NATIVE_AVAILABLE = loaded;
     }
 
-    private static double perlinNoise(double px, double py, double pz, long seed) {
+    public static double perlinNoise(double px, double py, double pz, long seed) {
         px *= DEFAULT_FREQ;
         py *= DEFAULT_FREQ;
         pz *= DEFAULT_FREQ;
@@ -103,11 +103,13 @@ public class BasicNoiseApi {
         double n011 = g011x * xf + g011y * (yf - 1) + g011z * (zf - 1);
         double n111 = g111x * (xf - 1) + g111y * (yf - 1) + g111z * (zf - 1);
 
-        return NoiseUtil.mix(
+        double raw = NoiseUtil.mix(
             NoiseUtil.mix(NoiseUtil.mix(n000, n100, u), NoiseUtil.mix(n010, n110, u), v),
             NoiseUtil.mix(NoiseUtil.mix(n001, n101, u), NoiseUtil.mix(n011, n111, u), v),
             w
         );
+        // 与 Rust 侧 NativeNoise.perlinNoise 相同的归一化表达式,统一输出 [0,1]
+        return (raw + 1.0) * 0.5;
     }
 
     public static void register(Globals globals) {
@@ -131,7 +133,8 @@ public class BasicNoiseApi {
                 } else {
                     result = perlinNoise(x, y, z, seed);
                 }
-                return LuaValue.valueOf((result + 1.0) * 0.5);
+                // 两路径均输出 [0,1](Rust 与 Java fallback 使用相同归一化表达式)
+                return LuaValue.valueOf(result);
             }
         });
 

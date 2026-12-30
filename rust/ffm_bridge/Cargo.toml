@@ -1,0 +1,30 @@
+[package]
+name = "ffm_bridge"
+version = "0.1.0"
+edition = "2021"
+
+# FFM (Foreign Function & Memory) C ABI 导出层。
+#
+# 与各 *_jni crate 并存：JNI 路径保持原样不动，这里只提供 C ABI 版本，
+# 供 Java 侧用 java.lang.foreign 调用，实测两者的性能差异。
+#
+# 设计要点（相对 JNI 的性能关键）：
+#   1. 输入零拷贝 —— JNI 版用 get_array_elements_critical().to_vec()，
+#      每个输入数组复制一次；这里直接 slice::from_raw_parts 借用调用方内存。
+#   2. 输出零拷贝 —— JNI 版 new_int_array + set_int_array_region 复制回去；
+#      这里写进调用方预分配的缓冲。
+#   3. 无 JNIEnv 往返 —— 不做 FindClass/GetMethodID 之类的 JNI 簿记。
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+variant_core = { path = "../variant_core" }
+voxel_lib = { path = "../voxel_lib" }
+voxel_gpu = { path = "../voxel_gpu" }
+noise_lib = { path = "../noise_lib" }
+metaball_lib = { path = "../metaball_lib" }
+color_lib = { path = "../color_lib" }
+patina_lib = { path = "../patina_lib" }
+aetherflow_lib = { path = "../aetherflow_lib" }
+magnet_lib = { path = "../magnet_lib" }
+voxelshader_lib = { path = "../voxelshader_lib" }

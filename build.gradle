@@ -1,37 +1,67 @@
 plugins {
-    id 'fabric-loom' version '1.16.2'
+    id 'net.fabricmc.fabric-loom' version '1.19-SNAPSHOT'
     id 'maven-publish'
 }
 
 version = project.mod_version
 group = project.maven_group
 
-base { archivesName = project.archives_base_name }
+base {
+    archivesName = project.archives_base_name
+}
 
 loom {
     splitEnvironmentSourceSets()
+
     mods {
         "morescript" {
             sourceSet sourceSets.main
             sourceSet sourceSets.client
         }
     }
+    // 注意：**不要**加 useLegacyMixinAp = true。
+    // 26.2 起官方取消混淆后 Loom 的 legacy Mixin AP 会去找 mappingsFinal 配置，
+    // 而免混淆环境里该配置不存在 → "Configuration with name 'mappingsFinal' not found"
+    // （26.3 / Loom 1.19 同样适用，迁移自 26.2 工程时保留此约束）
 }
 
-fabricApi { configureDataGeneration { client = true } }
+fabricApi {
+    configureDataGeneration {
+        client = true
+    }
+}
 
 repositories {
-    maven { url = 'https://jitpack.io' }
+    // jitpack 只在需要时启用：本工程当前没有任何依赖来自它
+    // （minecraft / loader / fabric-api 走 Fabric Maven，
+    //   Axiom 与 axiomclientapi 都是本地文件）。
+    // 但 Gradle 解析依赖时会遍历所有声明的仓库 —— 声明着它就会每次去
+    // https://jitpack.io 尝试连接，网络不通时表现为 "Connect timed out"，
+    // 在 IDEA 的自动构建里尤其烦人。故默认不声明。
+    // 真的要用 jitpack 时：gradlew build -PallowOnline=true
+    if (project.hasProperty('allowOnline')) {
+        maven { url = 'https://jitpack.io' }
+    }
 }
 
 dependencies {
+    // To change the versions see the gradle.properties file
     minecraft "com.mojang:minecraft:${project.minecraft_version}"
-    mappings "net.fabricmc:yarn:${project.yarn_mappings}:v2"
-    modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
-    modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
+    // 26.2 起官方取消混淆：**不需要也不允许**声明 mappings
+    // （声明 officialMojangMappings 会报 "Cannot use Mojang mappings in a non-obfuscated environment"）
+    implementation "net.fabricmc:fabric-loader:${project.loader_version}"
 
-    modCompileOnly files("run/mods/Axiom-5.4.2-for-MC1.21.4.jar")
-    def remappedAxiom = fileTree(dir: ".gradle/loom-cache/remapped_mods/remapped/unspecified", include: "**/Axiom-*.jar")
+    implementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
+
+    // Axiom 版本集中在 gradle.properties 里，避免散落硬编码。
+    // 注意：Loom 1.19 同样没有 modCompileOnly / modImplementation，
+    // 统一用标准 compileOnly（Axiom 是本地 jar，不需要再 remap）。
+    compileOnly files("run/mods/Axiom-${project.axiom_version}.jar")
+    // 只取**当前版本**的 remap 产物：loom 的缓存目录会同时保留历史版本，
+    // 用通配 "Axiom-*.jar" 会把新旧两个 Axiom 一起放进 classpath，
+    // 于是编译会静默解析到旧版 API（假绿），必须带版本前缀。
+    def remappedAxiom = fileTree(dir: ".gradle/loom-cache/remapped_mods/remapped/unspecified",
+                                 include: "**/Axiom-${project.axiom_version}-*.jar")
     clientCompileOnly remappedAxiom
     clientCompileOnly files("libs/axiomclientapi.jar")
 }
@@ -43,13 +73,16 @@ processResources {
     filteringCharset "UTF-8"
 
     from('rust/target/release') {
-        include '*.dll', '*.so', '*.dylib'
+        // 26.2 FFM 迁移后只打包 ffm_bridge。
+        // 旧 *_jni.dll 已无任何 Java 调用方（native 方法声明数 = 0），
+        // 剔除后 jar 减小约 2 MB；Rust 源码与 crate 保留，便于必要时回退。
+        include 'ffm_bridge.dll', 'libffm_bridge.so', 'libffm_bridge.dylib'
         into 'native'
     }
     filesMatching("fabric.mod.json") {
         expand "version": project.version,
-            "minecraft_version": project.minecraft_version,
-            "loader_version": project.loader_version
+                "minecraft_version": project.minecraft_version,
+                "loader_version": project.loader_version
     }
 }
 
@@ -59,8 +92,12 @@ tasks.register('buildRustNoise', Exec) {
 }
 processResources.dependsOn buildRustNoise
 
-def targetJavaVersion = 21
+def targetJavaVersion = 25
 tasks.withType(JavaCompile).configureEach {
+    // ensure that the encoding is set to UTF-8, no matter what the system default is
+    // this fixes some edge cases with special characters not displaying correctly
+    // see http://yodaconditions.net/blog/fix-for-java-file-encoding-problems-with-gradle.html
+    // If Javadoc is generated, this must be specified in that task too.
     it.options.encoding = "UTF-8"
     if (targetJavaVersion >= 10 || JavaVersion.current().isJava10Compatible()) {
         it.options.release.set(targetJavaVersion)
@@ -72,18 +109,32 @@ java {
     if (JavaVersion.current() < javaVersion) {
         toolchain.languageVersion = JavaLanguageVersion.of(targetJavaVersion)
     }
+    // Loom will automatically attach sourcesJar to a RemapSourcesJar task and to the "build" task
+    // if it is present.
+    // If you remove this line, sources will not be generated.
     withSourcesJar()
 }
 
 jar {
-    from("LICENSE") { rename { "${it}_${project.archives_base_name}" } }
+    from("LICENSE") {
+        rename { "${it}_${project.archives_base_name}" }
+    }
 }
 
+// configure the maven publication
 publishing {
     publications {
         create("mavenJava", MavenPublication) {
             artifactId = project.archives_base_name
             from components.java
         }
+    }
+
+    // See https://docs.gradle.org/current/userguide/publishing_maven.html for information on how to set up publishing.
+    repositories {
+        // Add repositories to publish to here.
+        // Notice: This block does NOT have the same function as the block in the top level.
+        // The repositories here will be used for publishing your artifact, not for
+        // retrieving dependencies.
     }
 }

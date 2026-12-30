@@ -1,7 +1,7 @@
 package com.morescript.api.noise.cellular;
 
-import com.morescript.api.noise.ffi.NativeLibLoader;
-import com.morescript.api.noise.ffi.NativeNoise;
+import com.morescript.jni.NativeLibLoader;
+import com.morescript.jni.NativeNoise;
 import org.luaj.vm2.Globals;
 import org.luaj.vm2.LuaError;
 import org.luaj.vm2.LuaValue;

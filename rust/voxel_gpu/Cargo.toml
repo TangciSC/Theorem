@@ -1,0 +1,19 @@
+[package]
+name = "voxel_gpu"
+version = "0.1.0"
+edition = "2021"
+
+# GPU 深轮采样后端（wgpu）：为 voxel_lib 的深轮（r32/r64）提供批量采样。
+#
+# 设计：本 crate 只负责「把 BVH/三角形上传显存 + 对一个体素格做 res³ 采样」，
+# 并把结果以 trait object（voxel_lib::gpu::GpuDeepSampler）交给 voxelize。
+# 变体选择/前缀和/守卫复核仍在 voxel_lib（CPU），因此输出语义与后端解耦，
+# 后续 CUDA 实现只需再实现同一个 trait。
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+voxel_lib = { path = "../voxel_lib" }
+wgpu = "24"
+pollster = "0.4"
+bytemuck = "1"

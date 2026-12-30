@@ -1,6 +1,6 @@
 package com.morescript.mixin;
 
-import com.morescript.client.MoreScriptClient;
+import com.morescript.ui.Icons;
 import com.moulberry.axiom.editor.EditorUI;
 
 import imgui.moulberry92.ImFontAtlas;
@@ -17,16 +17,20 @@ import com.llamalad7.mixinextras.sugar.Local;
 @Mixin(value = EditorUI.class, remap = false)
 public class EditorUIFontMixin {
 
-    @Inject(method = "initFonts", at = @At(value = "INVOKE", target = "Limgui/moulberry92/ImFontConfig;setMergeMode(Z)V", ordinal = 1, shift = At.Shift.AFTER), remap = false)
+    @Inject(method = "initFonts", at = @At(value = "INVOKE",
+        target = "Limgui/moulberry92/ImFontConfig;setMergeMode(Z)V", ordinal = 1,
+        shift = At.Shift.AFTER), remap = false)
     private static void initFonts(String languageCode, CallbackInfo ci,
                                    @Local ImGuiIO io,
                                    @Local(ordinal = 0) int size,
                                    @Local(ordinal = 0) ImFontConfig fontConfig) {
-        fontConfig.setName(MoreScriptClient.ICON_FONT_NAME);
-
         ImFontAtlas atlas = io.getFonts();
-        byte[] fontData = MoreScriptClient.loadFont("moreaxiomicons.ttf");
-        MoreScriptClient.icons = atlas.addFontFromMemoryTTF(
-            fontData, size * 2, fontConfig, MoreScriptClient.GLYPH_RANGES);
+        atlas.setTexMaxWidth(8192);
+        atlas.setTexMaxHeight(8192);
+
+        fontConfig.setName(Icons.FONT_NAME);
+        byte[] fontData = Icons.loadFont("moreaxiomicons.ttf");
+        Icons.font = atlas.addFontFromMemoryTTF(
+            fontData, size * 2, fontConfig, Icons.GLYPH_RANGES);
     }
 }

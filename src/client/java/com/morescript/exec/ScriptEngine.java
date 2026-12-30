@@ -3,6 +3,7 @@ package com.morescript.exec;
 import java.util.List;
 
 import com.moulberry.axiom.render.regions.ChunkedBlockRegion;
+import com.moulberry.axiom.world_modification.undo.AdditionalUndoOperation;
 
 import org.luaj.vm2.Globals;
 import org.luaj.vm2.LuaTable;
@@ -14,7 +15,9 @@ import com.morescript.api.color.ColorApi;
 import com.morescript.api.math.DistanceApi;
 import com.morescript.api.block.LightLevelApi;
 import com.morescript.bootstrap.LuaBootstrapper;
+import com.morescript.i18n.I18n;
 import com.morescript.ide.LuaOutputSink;
+import com.morescript.staging.ScriptStagingRegion;
 import com.morescript.api.math.MathApi;
 import com.morescript.api.math.RotationApi;
 
@@ -24,8 +27,8 @@ import com.morescript.api.noise.basic.BasicNoiseApi;
 import com.morescript.api.noise.cellular.CellularNoiseApi;
 import com.morescript.api.noise.spectral.SpectralNoiseApi;
 
-import net.minecraft.block.BlockState;
-import net.minecraft.util.math.BlockPos;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.core.BlockPos;
 
 public class ScriptEngine {
 
@@ -63,7 +66,17 @@ public class ScriptEngine {
     }
 
     public void apply() {
-        staging.apply("RunTool");
+        staging.apply(I18n.get("tool.run.name"));
+    }
+
+    /**
+     * 提交暂存改动，并挂上附加撤销操作 —— Ctrl+Z 撤销这批方块时会一并还原工具状态
+     * （RunTool 的多点批量执行靠它恢复控制点）。
+     *
+     * @param undoOp 可为 {@code null}，等价于 {@link #apply()}
+     */
+    public void apply(AdditionalUndoOperation undoOp) {
+        staging.apply(I18n.get("tool.run.name"), undoOp);
     }
 
     private void registerApis() {
@@ -73,7 +86,7 @@ public class ScriptEngine {
         MathApi.register(globals);
 
         RotationApi.register(globals);
-        MiscApi.register(globals);
+        MiscApi.register(globals, staging);
         BlockApi.register(globals);
         BasicNoiseApi.register(globals);
         CellularNoiseApi.register(globals);
@@ -91,7 +104,7 @@ public class ScriptEngine {
         globals.set("index", LuaValue.valueOf(i));
     }
 
-    public void setGizmoPositions(List<net.minecraft.util.math.Vec3d> positions) {
+    public void setGizmoPositions(List<net.minecraft.world.phys.Vec3> positions) {
         var t = new LuaTable();
         for (int i = 0; i < positions.size(); i++) {
             var v = positions.get(i);

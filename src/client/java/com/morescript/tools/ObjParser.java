@@ -1,14 +1,20 @@
 package com.morescript.tools;
 
 import com.github.quickhull3d.Point3d;
+import com.mojang.blaze3d.vertex.MeshData;
 
 import javax.imageio.ImageIO;
 import java.awt.image.BufferedImage;
 import java.io.*;
 import java.nio.file.*;
 import java.util.*;
+import java.util.regex.Pattern;
 
 public class ObjParser {
+
+    /** 预编译：百万行 OBJ 下 String.split("\\\\s+") 每次重新编译正则，会明显拖慢加载。 */
+    private static final Pattern WS = Pattern.compile("\\\\s+");
+    private static final Pattern SLASH = Pattern.compile("/");
 
     public static class ObjMaterial {
         public final String name;
@@ -64,8 +70,10 @@ public class ObjParser {
         List<String> warnings = new ArrayList<>();
         int currentMat = -1;
 
-        for (String line : Files.readAllLines(path)) {
-            line = line.trim();
+        try (BufferedReader reader = Files.newBufferedReader(path)) {
+        String rawLine;
+        while ((rawLine = reader.readLine()) != null) {
+            String line = rawLine.trim();
             if (line.isEmpty() || line.startsWith("#")) continue;
 
             String[] parts = line.split("\\s+");
@@ -94,7 +102,7 @@ public class ObjParser {
                 case "f" -> {
                     FaceCorner[] corners = new FaceCorner[parts.length - 1];
                     for (int i = 1; i < parts.length; i++) {
-                        String[] comps = parts[i].split("/");
+                        String[] comps = SLASH.split(parts[i]);
                         int vi = Integer.parseInt(comps[0]);
                         vi = (vi < 0) ? verts.size() + vi : vi - 1;
                         int ti = -1;
@@ -107,6 +115,7 @@ public class ObjParser {
                     emitFace(corners, verts, faces, faceUvList, faceMatList, diagonals, currentMat);
                 }
             }
+        }
         }
 
         if (verts.isEmpty() || faces.isEmpty()) {
@@ -241,7 +250,7 @@ public class ObjParser {
     }
 
     public static List<String> listModels() {
-        Path dir = Paths.get("config", "morescript", "models");
+        Path dir = Paths.get("config", "morescript", "assets", "models");
         List<String> result = new ArrayList<>();
         if (!Files.isDirectory(dir)) {
             try { Files.createDirectories(dir); } catch (IOException ignored) {}

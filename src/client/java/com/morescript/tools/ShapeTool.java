@@ -1,35 +1,29 @@
 package com.morescript.tools;
 
 import java.util.*;
+import net.minecraft.world.InteractionResult;
 
 import com.moulberry.axiom.UserAction;
-import com.moulberry.axiom.core_rendering.AxiomRenderPipelines;
-import com.moulberry.axiom.core_rendering.AxiomRenderer;
 import com.moulberry.axiom.render.AxiomWorldRenderContext;
-import com.moulberry.axiom.render.Shapes;
-import com.moulberry.axiom.render.VertexConsumerProvider;
-import com.moulberry.axiom.restrictions.AxiomPermission;
 import com.moulberry.axiom.tools.Tool;
 import com.moulberry.axiom.tools.ToolManager;
-import com.moulberry.axiom.tools.modelling.GizmoList;
 import com.moulberry.axiom.world_modification.undo.AdditionalUndoOperation;
 
 import com.github.quickhull3d.Point3d;
 
-import com.morescript.tools.shared.BlockPalette;
-import com.morescript.tools.shared.VoxelBlockStates;
+import com.morescript.tools.shared.ToolPresetWidget;
 import com.morescript.tools.shared.VoxelizationHelper;
+import com.morescript.tools.shared.WireframeUtils;
 import com.morescript.i18n.I18n;
 import com.morescript.ide.MoreScriptConfig;
 
-import com.morescript.tools.shared.ImGuiSafe;
+import com.morescript.ui.ImGuiSafe;
 import imgui.moulberry92.ImGui;
 
-import net.minecraft.client.render.VertexFormats;
-import net.minecraft.nbt.NbtCompound;
-import net.minecraft.util.math.Vec3d;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.world.phys.Vec3;
 
-public class ShapeTool implements Tool {
+public class ShapeTool extends AbstractVoxelTool {
 
     public static final String[] SHAPE_NAMES = {
         "tool.shape.type_sphere","tool.shape.type_box","tool.shape.type_octahedron",
@@ -74,31 +68,55 @@ public class ShapeTool implements Tool {
 
     private static class MeshResult { final Point3d[] vertices; final int[][] faces; MeshResult(Point3d[] v, int[][] f) { vertices = v; faces = f; } }
 
-    private final GizmoList gizmoList = new GizmoList();
     private final List<ShapeData> shapes = new ArrayList<>();
-    private final char iconChar;
 
-    public ShapeTool(char iconChar) { this.iconChar = iconChar; }
+    public ShapeTool(char iconChar) { super(iconChar); }
     private int[] shapeVertexCounts;
     private Point3d[] cachedHollowVertices; private int[][] cachedHollowFaces;
 
     private int selectedIndex = -1;
-    private int lastGizmoHash;
-    private Point3d[] cachedVertices; private int[][] cachedFaces;
 
-    private boolean keepOnExecute;
-    private boolean useSlabs=true,useStairs=true,useTrapdoors=true,usePistons=true,useWalls=true,usePanes=true,useDaylightDetectors=true;
-    private final VoxelizationHelper.Result debug = new VoxelizationHelper.Result();
-    private final BlockPalette palette = new BlockPalette();
+    private final ToolPresetWidget presetWidget = new ToolPresetWidget("shape",
+        tag -> { loadSettings(tag); },
+        () -> { CompoundTag tag = new CompoundTag(); writeSettings(tag); return tag; });
 
     @Override public String name() { return I18n.get("tool.shape.name"); }
-    @Override public char iconChar() { return this.iconChar; }
-    @Override public String keybindId() { return null; }
-    @Override public int defaultKeybind() { return 0; }
-    @Override public EnumSet<AxiomPermission> requiredPermissions() { return EnumSet.of(AxiomPermission.TOOL); }
-    @Override public void writeSettings(NbtCompound tag) { palette.writeNbt(tag); }
-    @Override public void loadSettings(NbtCompound tag) { palette.readNbt(tag); }
+    @Override public void writeSettings(CompoundTag tag) {
+        writeCommonSettings(tag);
+    }
+    @Override public void loadSettings(CompoundTag tag) {
+        loadCommonSettings(tag);
+    }
     private void syncGizmoList() { if (selectedIndex >= shapes.size()) selectedIndex = shapes.size() - 1; }
+
+    /**
+     * 撤销/重做之后把 shapes 的数量对齐到控制点数量。
+     *
+     * <p>撤销一步 {@code AddGizmo} 数量减一、撤销 {@code MoveGizmo} 数量不变 —— 所以不能
+     * 拿"size 有没有变"当成功判据，只能按数量对齐：两种历史都能正确处理，也不会越界。
+     *
+     * <p>撤销"删除"或重做"新增"时补出来的是默认形状：Axiom 的 gizmo 历史只存位置、
+     * 不存 ShapeData，这是既有局限（原实现同样补的是 {@code new ShapeData(0)}）。
+     */
+    private void syncShapesToGizmos() {
+        int n = gizmoList.getGizmos().size();
+        while (shapes.size() > n) shapes.remove(shapes.size() - 1);
+        while (shapes.size() < n) shapes.add(new ShapeData(0));
+        if (selectedIndex >= shapes.size()) selectedIndex = shapes.size() - 1;
+    }
+
+    /** 控制点改动后的统一收尾：除基类缓存外，形状工具另有几份与形状列表绑定的缓存。 */
+    @Override
+    protected void onGizmosChanged() {
+        super.onGizmosChanged();
+        shapeVertexCounts = null;
+        cachedHollowVertices = null;
+        cachedHollowFaces = null;
+        lastPartitionHash = Integer.MIN_VALUE;
+        lastPartitionSelection = Integer.MIN_VALUE;
+        cachedHollowEdges = null;
+        lastHollowEdgeHash = Integer.MIN_VALUE;
+    }
     private boolean needsStretch(ShapeData sd) { return sd.stretchX != 1.0f || sd.stretchY != 1.0f || sd.stretchZ != 1.0f; }
 
     @Override
@@ -135,22 +153,8 @@ public class ShapeTool implements Tool {
     private void renderEdges(AxiomWorldRenderContext ctx, Point3d[] vertices, int[][] faces, float r, float g, float b, boolean simplify) {
         if (vertices == null || faces == null) return;
         Set<Long> edges = simplify ? extractPerimeterEdges(faces) : extractAllEdges(faces);
-        var ps = ctx.poseStack(); var vcp = VertexConsumerProvider.shared();
-        var buf = vcp.begin(net.minecraft.client.render.VertexFormat.DrawMode.DEBUG_LINES, VertexFormats.LINES);
-        ps.push(); ps.translate(-ctx.position().x, -ctx.position().y, -ctx.position().z); var entry = ps.peek();
-        for (long edge : edges) {
-            int ea = (int)(edge >>> 32), eb = (int)(edge & 0xFFFFFFFFL);
-            if (ea < vertices.length && eb < vertices.length) {
-                Point3d p1 = vertices[ea], p2 = vertices[eb];
-                Shapes.line(buf, entry, new Vec3d(p1.x,p1.y,p1.z), new Vec3d(p2.x,p2.y,p2.z));
-            }
-        }
-        ps.pop(); var mesh = vcp.build();
-        AxiomRenderer.setLineWidthLegacy(2.0f); AxiomRenderer.setShaderColour(r,g,b,1);
-        AxiomRenderer.renderPipeline(AxiomRenderPipelines.LINES_WITHOUT_WRITE_DEPTH, null, mesh, false);
-        AxiomRenderer.setShaderColour(r,g,b,0.35f);
-        AxiomRenderer.renderPipeline(AxiomRenderPipelines.LINES_IGNORE_DEPTH, null, mesh, true);
-        AxiomRenderer.setLineWidthLegacy(1.0f); AxiomRenderer.setShaderColour(1,1,1,1);
+        float lw = MoreScriptConfig.getWireframeLineWidth();
+        WireframeUtils.renderThickEdges(ctx, vertices, edges, r, g, b, r, g, b, 0.35f, lw);
     }
 
     private void drawWireframe(AxiomWorldRenderContext ctx) {
@@ -158,57 +162,107 @@ public class ShapeTool implements Tool {
         if (cachedVertices == null || cachedFaces == null) return;
         if (shapes.isEmpty() || shapeVertexCounts == null) return;
 
-        Map<Integer, Integer> vertToShape = new HashMap<>();
-        int vidx = 0;
-        for (int i = 0; i < shapes.size(); i++) {
-            int count = shapeVertexCounts[i];
-            for (int v = 0; v < count; v++) vertToShape.put(vidx + v, i);
-            vidx += count;
-        }
-
         boolean simplify = MoreScriptConfig.isSimplifyWireframe();
-        Set<Long> edges = simplify ? extractPerimeterEdges(cachedFaces) : extractAllEdges(cachedFaces);
-        var ps = ctx.poseStack(); var vcp = VertexConsumerProvider.shared();
+        Set<Long> allEdges = simplify ? cachedPerimeterEdges() : allPairsEdges();
+        if (allEdges == null) return;
 
-        for (int pass = 0; pass < 2; pass++) {
-            boolean selectedPass = (pass == 0);
-            var buf = vcp.begin(net.minecraft.client.render.VertexFormat.DrawMode.DEBUG_LINES, VertexFormats.LINES);
-            ps.push(); ps.translate(-ctx.position().x, -ctx.position().y, -ctx.position().z); var entry = ps.peek();
-            for (long edge : edges) {
+        // 选中/未选中分区只在（网格, 选中项, 简化开关）变化时重算；旧实现每帧 clear+逐边装箱重建。
+        if (lastPartitionHash != lastGizmoHash || lastPartitionSelection != selectedIndex
+                || lastPartitionSimplify != simplify) {
+            lastPartitionHash = lastGizmoHash;
+            lastPartitionSelection = selectedIndex;
+            lastPartitionSimplify = simplify;
+            Map<Integer, Integer> vertToShape = cachedVertToShape();
+            cachedSelEdges.clear();
+            cachedUnsEdges.clear();
+            for (long edge : allEdges) {
                 int a = (int)(edge >>> 32), b = (int)(edge & 0xFFFFFFFFL);
-                int sa = vertToShape.getOrDefault(a, -1), sb = vertToShape.getOrDefault(b, -1);
-                boolean hasSelected = (sa == selectedIndex || sb == selectedIndex);
-                boolean bothSelected = (sa == selectedIndex && sb == selectedIndex);
-                if (selectedPass && !hasSelected) continue;
-                if (!selectedPass && (bothSelected || hasSelected)) continue;
-                Point3d p1 = cachedVertices[a], p2 = cachedVertices[b];
-                Shapes.line(buf, entry, new Vec3d(p1.x,p1.y,p1.z), new Vec3d(p2.x,p2.y,p2.z));
+                boolean hasSel = (vertToShape.getOrDefault(a, -1) == selectedIndex
+                               || vertToShape.getOrDefault(b, -1) == selectedIndex);
+                if (hasSel) cachedSelEdges.add(edge); else cachedUnsEdges.add(edge);
             }
-            ps.pop(); var mesh = vcp.build();
-            AxiomRenderer.setLineWidthLegacy(2.0f);
-            if (selectedPass) { AxiomRenderer.setShaderColour(0,1,0,1); }
-            else { AxiomRenderer.setShaderColour(0,0.5f,0,1); }
-            AxiomRenderer.renderPipeline(AxiomRenderPipelines.LINES_WITHOUT_WRITE_DEPTH, null, mesh, false);
-            if (selectedPass) AxiomRenderer.setShaderColour(0,1,0,0.35f);
-            else AxiomRenderer.setShaderColour(0,0.5f,0,0.35f);
-            AxiomRenderer.renderPipeline(AxiomRenderPipelines.LINES_IGNORE_DEPTH, null, mesh, true);
         }
-        AxiomRenderer.setLineWidthLegacy(1.0f); AxiomRenderer.setShaderColour(1,1,1,1);
 
-        for (int si = 0; si < shapes.size(); si++) {
-            var sd = shapes.get(si);
-            if (sd.hollow && cachedHollowVertices != null && cachedHollowFaces != null)
-                renderEdges(ctx, cachedHollowVertices, cachedHollowFaces, 0.6f, 0.6f, 0.6f, simplify);
+        float lw = MoreScriptConfig.getWireframeLineWidth();
+        float ar = MoreScriptConfig.getWireColorR(), ag = MoreScriptConfig.getWireColorG(), ab = MoreScriptConfig.getWireColorB();
+        float ir = MoreScriptConfig.getWireInactiveR(), ig = MoreScriptConfig.getWireInactiveG(), ib = MoreScriptConfig.getWireInactiveB();
+
+        WireframeUtils.renderThickEdges(ctx, cachedVertices, cachedSelEdges, ar, ag, ab, ar, ag, ab, 0.35f, lw);
+        WireframeUtils.renderThickEdges(ctx, cachedVertices, cachedUnsEdges, ir, ig, ib, ir, ig, ib, 0.35f, lw);
+
+        // hollow 网格全局只有一份：有任意 hollow 形状就画一次（旧实现按 hollow 形状数量重复画 k 次）。
+        boolean anyHollow = false;
+        for (var sd : shapes) {
+            if (sd.hollow) { anyHollow = true; break; }
+        }
+        if (anyHollow && cachedHollowVertices != null && cachedHollowFaces != null) {
+            Set<Long> hollowEdges = hollowEdges(simplify);
+            if (hollowEdges != null && !hollowEdges.isEmpty()) {
+                WireframeUtils.renderThickEdges(ctx, cachedHollowVertices, hollowEdges,
+                    0.6f, 0.6f, 0.6f, 0.6f, 0.6f, 0.6f, 0.35f, lw);
+            }
         }
     }
 
-    private Vec3d getGizmoCenter(int idx) {
+    private Set<Long> cachedPerimeterEdges;
+    private int lastPerimeterStamp;
+    private boolean lastSimplify;
+    private final Set<Long> cachedSelEdges = new HashSet<>();
+    private final Set<Long> cachedUnsEdges = new HashSet<>();
+    private Map<Integer, Integer> cachedVertToShape;
+    private int lastVertToShapeStamp;
+
+    /** 选中/未选中边集分区缓存 key：网格 + 选中下标 + 简化开关。 */
+    private int lastPartitionHash = Integer.MIN_VALUE;
+    private int lastPartitionSelection = Integer.MIN_VALUE;
+    private boolean lastPartitionSimplify;
+    /** hollow 边集缓存（hollow 网格全局只有一份，不应每帧重算、更不应按 hollow 数量重复画）。 */
+    private Set<Long> cachedHollowEdges;
+    private int lastHollowEdgeHash = Integer.MIN_VALUE;
+    private boolean lastHollowSimplify;
+
+    private Set<Long> cachedPerimeterEdges() {
+        boolean simplify = MoreScriptConfig.isSimplifyWireframe();
+        if (cachedPerimeterEdges == null || lastPerimeterStamp != lastGizmoHash || lastSimplify != simplify) {
+            cachedPerimeterEdges = extractPerimeterEdges(cachedFaces);
+            lastPerimeterStamp = lastGizmoHash;
+            lastSimplify = simplify;
+        }
+        return cachedPerimeterEdges;
+    }
+
+    private Map<Integer, Integer> cachedVertToShape() {
+        if (cachedVertToShape == null || lastVertToShapeStamp != lastGizmoHash) {
+            Map<Integer, Integer> map = new HashMap<>();
+            int vidx = 0;
+            for (int i = 0; i < shapes.size(); i++) {
+                int count = shapeVertexCounts[i];
+                for (int v = 0; v < count; v++) map.put(vidx + v, i);
+                vidx += count;
+            }
+            cachedVertToShape = map;
+            lastVertToShapeStamp = lastGizmoHash;
+        }
+        return cachedVertToShape;
+    }
+
+    /** hollow 边集按（网格, 简化开关）缓存，避免每帧重新 extract。 */
+    private Set<Long> hollowEdges(boolean simplify) {
+        if (cachedHollowEdges == null || lastHollowEdgeHash != lastGizmoHash || lastHollowSimplify != simplify) {
+            cachedHollowEdges = simplify ? extractPerimeterEdges(cachedHollowFaces) : extractAllEdges(cachedHollowFaces);
+            lastHollowEdgeHash = lastGizmoHash;
+            lastHollowSimplify = simplify;
+        }
+        return cachedHollowEdges;
+    }
+
+    private Vec3 getGizmoCenter(int idx) {
         var gizmos = gizmoList.getGizmos();
-        if (idx >= gizmos.size()) return Vec3d.ZERO;
+        if (idx >= gizmos.size()) return Vec3.ZERO;
         return ((com.moulberry.axiom.gizmo.Gizmo) gizmos.get(idx)).getInterpPosition();
     }
 
-    private MeshResult computeSingleShape(ShapeData sd, Vec3d center) {
+    private MeshResult computeSingleShape(ShapeData sd, Vec3 center) {
         double cx = center.x, cy = center.y, cz = center.z;
         MeshResult mr = switch (sd.shapeMode) {
             case 0 -> computeSphere(sd, cx, cy, cz);
@@ -239,6 +293,8 @@ public class ShapeTool implements Tool {
         syncGizmoList();
         int hash = gizmoHash();
         if (hash == lastGizmoHash && cachedFaces != null) return;
+        // 拖动 / gizmo 插值 / 拖参数滑块时 hash 每帧变化：限频重建，避免所有形状每帧全量重算
+        if (!meshThrottle.allow()) return;
         lastGizmoHash = hash;
         cachedHollowVertices = null; cachedHollowFaces = null;
         if (shapes.isEmpty()) { cachedFaces=null; cachedVertices=null; shapeVertexCounts=null; return; }
@@ -291,7 +347,7 @@ public class ShapeTool implements Tool {
 
     private MeshResult computeHollowInner(MeshResult outer, float cx, float cy, float cz, int thickness) {
         Point3d[] oV = outer.vertices; int[][] oF = outer.faces;
-        Vec3d centroid = new Vec3d(cx, cy, cz);
+        Vec3 centroid = new Vec3(cx, cy, cz);
         Map<String, Integer> weldMap = new HashMap<>();
         List<Point3d> iVerts = new ArrayList<>();
         List<int[]> iFaces = new ArrayList<>();
@@ -299,9 +355,9 @@ public class ShapeTool implements Tool {
             int[] innerFace = new int[f.length];
             for (int k = 0; k < f.length; k++) {
                 int vi = f[k]; Point3d p = oV[vi];
-                Vec3d dir = new Vec3d(centroid.x - p.x, centroid.y - p.y, centroid.z - p.z);
+                Vec3 dir = new Vec3(centroid.x - p.x, centroid.y - p.y, centroid.z - p.z);
                 double len = dir.length();
-                if (len > 1e-10) dir = dir.multiply(1.0 / len);
+                if (len > 1e-10) dir = dir.scale(1.0 / len);
                 Point3d ip = new Point3d(p.x + dir.x * thickness, p.y + dir.y * thickness, p.z + dir.z * thickness);
                 String key = String.format("%.4f,%.4f,%.4f", ip.x, ip.y, ip.z);
                 Integer existing = weldMap.get(key);
@@ -503,13 +559,22 @@ public class ShapeTool implements Tool {
         return h;
     }
 
-    private void executeVoxel() { executeVoxel(null); }
+    private boolean executeVoxel() { return executeVoxel(null); }
 
-    private void executeVoxel(AdditionalUndoOperation undoOp) {
-        computeMesh();if(cachedFaces==null||cachedVertices==null)return;if(shapes.isEmpty())return;
-        VoxelizationHelper.BlockResolver r=(x,y,z,ty,fill)->palette.resolve(ty);
+    /**
+     * 体素化并写入世界。
+     *
+     * @return 是否真的写入了世界（几何为空 / 没有形状 / 原生结果为空都算没执行）；
+     *         调用方**不应**把 false 当成一次成功的执行去清空控制点。
+     */
+    private boolean executeVoxel(AdditionalUndoOperation undoOp) {
+        meshThrottle.reset();   // 执行必须用最新参数生成的网格，不能被节流挡在旧网格上
+        computeMesh();
+        if (cachedFaces == null || cachedVertices == null) return false;
+        if (shapes.isEmpty()) return false;
+        VoxelizationHelper.BlockResolver r = (x, y, z, ty, fill) -> palette.resolve(ty);
         int[][] triFaces = triangulate(cachedFaces);
-        VoxelizationHelper.executeVoxel(cachedVertices,triFaces,false,useSlabs,useStairs,useTrapdoors,usePistons,useWalls,usePanes,useDaylightDetectors,"ShapeTool",debug,r,undoOp);
+        return VoxelizationHelper.executeVoxel(cachedVertices, triFaces, false, variants, debug, r, undoOp) != null;
     }
 
     private static int[][] triangulate(int[][] faces) {
@@ -523,60 +588,280 @@ public class ShapeTool implements Tool {
 
     @Override
     public void displayImguiOptions() {
-        int n=shapes.size();ImGui.separator();ImGuiSafe.text(I18n.get("tool.shape.placed_count",n));
-        if(n==0){ImGuiSafe.textDisabled(I18n.get("tool.shape.hint_add"));ImGui.separator();return;}
-        if(n>1){String prev=selectedIndex>=0?"#"+ (selectedIndex+1)+" - "+I18n.get(SHAPE_NAMES[shapes.get(selectedIndex).shapeMode]):I18n.get("tool.shape.select_shape");
-        if(ImGui.beginCombo("##shapeSelect",prev)){for(int i=0;i<n;i++){var s=shapes.get(i);if(ImGui.selectable("#"+(i+1)+" - "+I18n.get(SHAPE_NAMES[s.shapeMode]),i==selectedIndex)){selectedIndex=i;lastGizmoHash=0;}}ImGui.endCombo();}}
-        ImGui.separator();if(selectedIndex<0||selectedIndex>=shapes.size())return;var sd=shapes.get(selectedIndex);
-        if(ImGui.beginCombo("##shape",I18n.get(SHAPE_NAMES[sd.shapeMode]))){        for(int i=0;i<12;i++){if(ImGui.selectable(I18n.get(SHAPE_NAMES[i]),sd.shapeMode==i)){sd.shapeMode=i;lastGizmoHash=0;}}ImGui.endCombo();}
-        switch(sd.shapeMode){
-            case 0->{float[] rr={sd.radius};ImGui.sliderFloat(I18n.get("tool.shape.slider_radius"),rr,0.5f,16f);if(rr[0]!=sd.radius){sd.radius=rr[0];lastGizmoHash=0;}int[]ss={sd.segments};ImGui.sliderInt(I18n.get("tool.shape.slider_segments"),ss,4,128);if(ss[0]!=sd.segments){sd.segments=ss[0];lastGizmoHash=0;}}
-            case 3->{float[]rr={sd.radius};ImGui.sliderFloat(I18n.get("tool.shape.slider_radius"),rr,0.5f,16f);if(rr[0]!=sd.radius){sd.radius=rr[0];lastGizmoHash=0;}float[]hh={sd.height};ImGui.sliderFloat(I18n.get("tool.shape.slider_height"),hh,0.5f,32f);if(hh[0]!=sd.height){sd.height=hh[0];lastGizmoHash=0;}int[]ss={sd.segments};ImGui.sliderInt(I18n.get("tool.shape.slider_segments"),ss,4,128);if(ss[0]!=sd.segments){sd.segments=ss[0];lastGizmoHash=0;}}
-            case 4->{float[]rr={sd.radius};ImGui.sliderFloat(I18n.get("tool.shape.slider_radius"),rr,0.5f,16f);if(rr[0]!=sd.radius){sd.radius=rr[0];lastGizmoHash=0;}float[]ee={sd.exponent};ImGui.sliderFloat(I18n.get("tool.shape.slider_exponent"),ee,0.1f,10f);if(ee[0]!=sd.exponent){sd.exponent=ee[0];lastGizmoHash=0;}int[]ss={sd.segments};ImGui.sliderInt(I18n.get("tool.shape.slider_segments"),ss,4,128);if(ss[0]!=sd.segments){sd.segments=ss[0];lastGizmoHash=0;}}
-            case 5->{float[]rr={sd.radius};ImGui.sliderFloat(I18n.get("tool.shape.slider_radius"),rr,0.5f,16f);if(rr[0]!=sd.radius){sd.radius=rr[0];lastGizmoHash=0;}float[]hh={sd.height};ImGui.sliderFloat(I18n.get("tool.shape.slider_height"),hh,0.5f,32f);if(hh[0]!=sd.height){sd.height=hh[0];lastGizmoHash=0;}float[]ee={sd.exponent};ImGui.sliderFloat(I18n.get("tool.shape.slider_exponent"),ee,0.1f,10f);if(ee[0]!=sd.exponent){sd.exponent=ee[0];lastGizmoHash=0;}int[]ss={sd.segments};ImGui.sliderInt(I18n.get("tool.shape.slider_segments"),ss,4,128);if(ss[0]!=sd.segments){sd.segments=ss[0];lastGizmoHash=0;}}
-            case 6->{float[]rr={sd.radius};ImGui.sliderFloat(I18n.get("tool.shape.slider_radius"),rr,0.5f,16f);if(rr[0]!=sd.radius){sd.radius=rr[0];lastGizmoHash=0;}float[]hh={sd.height};ImGui.sliderFloat(I18n.get("tool.shape.slider_height"),hh,0.5f,32f);if(hh[0]!=sd.height){sd.height=hh[0];lastGizmoHash=0;}int[]ss={sd.segments};ImGui.sliderInt(I18n.get("tool.shape.slider_segments"),ss,4,64);if(ss[0]!=sd.segments){sd.segments=ss[0];lastGizmoHash=0;}}
-            case 7->{float[]rr={sd.radius};ImGui.sliderFloat(I18n.get("tool.shape.slider_radius"),rr,0.5f,16f);if(rr[0]!=sd.radius){sd.radius=rr[0];lastGizmoHash=0;}float[]ir={sd.innerRadius};ImGui.sliderFloat(I18n.get("tool.shape.slider_inner_radius"),ir,0.1f,15f);if(ir[0]!=sd.innerRadius){sd.innerRadius=ir[0];lastGizmoHash=0;}float[]hh={sd.height};ImGui.sliderFloat(I18n.get("tool.shape.slider_height"),hh,0.5f,32f);if(hh[0]!=sd.height){sd.height=hh[0];lastGizmoHash=0;}int[]ss={sd.segments};ImGui.sliderInt(I18n.get("tool.shape.slider_segments"),ss,4,128);if(ss[0]!=sd.segments){sd.segments=ss[0];lastGizmoHash=0;}}
-            case 8->{float[]bs={sd.baseSize};ImGui.sliderFloat(I18n.get("tool.shape.slider_base_size"),bs,0.5f,16f);if(bs[0]!=sd.baseSize){sd.baseSize=bs[0];lastGizmoHash=0;}float[]hh={sd.height};ImGui.sliderFloat(I18n.get("tool.shape.slider_height"),hh,0.5f,32f);if(hh[0]!=sd.height){sd.height=hh[0];lastGizmoHash=0;}int[]si={sd.sides};ImGui.sliderInt(I18n.get("tool.shape.slider_sides"),si,3,16);if(si[0]!=sd.sides){sd.sides=si[0];lastGizmoHash=0;}}
-            case 11->{float[]R={sd.ringMajorR};ImGui.sliderFloat(I18n.get("tool.shape.slider_major_radius"),R,1f,16f);if(R[0]!=sd.ringMajorR){sd.ringMajorR=R[0];lastGizmoHash=0;}float[]r2={sd.ringMinorR};ImGui.sliderFloat(I18n.get("tool.shape.slider_minor_radius"),r2,0.2f,8f);if(r2[0]!=sd.ringMinorR){sd.ringMinorR=r2[0];lastGizmoHash=0;}int[]rs={sd.ringSegs};ImGui.sliderInt(I18n.get("tool.shape.slider_ring_segments"),rs,16,64);if(rs[0]!=sd.ringSegs){sd.ringSegs=rs[0];lastGizmoHash=0;}int[]ts={sd.ringTubeSegs};ImGui.sliderInt(I18n.get("tool.shape.slider_tube_segments"),ts,8,32);if(ts[0]!=sd.ringTubeSegs){sd.ringTubeSegs=ts[0];lastGizmoHash=0;}}
-            case 12->{float[]tr={sd.coneTopR};ImGui.sliderFloat(I18n.get("tool.shape.slider_top_radius"),tr,0f,8f);if(tr[0]!=sd.coneTopR){sd.coneTopR=tr[0];lastGizmoHash=0;}float[]br={sd.coneBottomR};ImGui.sliderFloat(I18n.get("tool.shape.slider_bottom_radius"),br,1f,16f);if(br[0]!=sd.coneBottomR){sd.coneBottomR=br[0];lastGizmoHash=0;}float[]h={sd.height};ImGui.sliderFloat(I18n.get("tool.shape.slider_height"),h,1f,16f);if(h[0]!=sd.height){sd.height=h[0];lastGizmoHash=0;}int[]cs={sd.segments};ImGui.sliderInt(I18n.get("tool.shape.slider_segments"),cs,8,64);if(cs[0]!=sd.segments){sd.segments=cs[0];lastGizmoHash=0;}}
+        int n = shapes.size();
+        ImGui.separator();
+        ImGuiSafe.text(I18n.get("tool.shape.placed_count", n));
+        if (n == 0) {
+            ImGuiSafe.textDisabled(I18n.get("tool.shape.hint_add"));
+            ImGui.separator();
+            return;
+        }
+        if (n > 1) {
+            String prev = selectedIndex >= 0
+                ? "#" + (selectedIndex + 1) + " - " + I18n.get(SHAPE_NAMES[shapes.get(selectedIndex).shapeMode])
+                : I18n.get("tool.shape.select_shape");
+            if (ImGui.beginCombo("##shapeSelect", prev)) {
+                for (int i = 0; i < n; i++) {
+                    var s = shapes.get(i);
+                    if (ImGui.selectable("#" + (i + 1) + " - " + I18n.get(SHAPE_NAMES[s.shapeMode]), i == selectedIndex)) {
+                        selectedIndex = i;
+                        lastGizmoHash = 0;
+                    }
+                }
+                ImGui.endCombo();
+            }
         }
         ImGui.separator();
-        if(ImGui.collapsingHeader(I18n.get("tool.shape.rotation"))){float[]pt2={sd.pitch};ImGui.sliderFloat(I18n.get("tool.shape.slider_pitch"),pt2,-180f,180f);if(pt2[0]!=sd.pitch){sd.pitch=pt2[0];lastGizmoHash=0;}float[]yw2={sd.yaw};ImGui.sliderFloat(I18n.get("tool.shape.slider_yaw"),yw2,-180f,180f);if(yw2[0]!=sd.yaw){sd.yaw=yw2[0];lastGizmoHash=0;}float[]rl={sd.roll};ImGui.sliderFloat(I18n.get("tool.shape.slider_roll"),rl,-180f,180f);if(rl[0]!=sd.roll){sd.roll=rl[0];lastGizmoHash=0;}}
-        ImGui.separator();
-        if(sd.splitAxes){if(ImGui.collapsingHeader(I18n.get("tool.shape.per_axis"))){float[]sx={sd.stretchX};ImGui.sliderFloat(I18n.get("tool.shape.stretch_x"),sx,0.1f,5f);if(sx[0]!=sd.stretchX){sd.stretchX=sx[0];lastGizmoHash=0;}float[]sy={sd.stretchY};ImGui.sliderFloat(I18n.get("tool.shape.stretch_y"),sy,0.1f,5f);if(sy[0]!=sd.stretchY){sd.stretchY=sy[0];lastGizmoHash=0;}float[]sz={sd.stretchZ};ImGui.sliderFloat(I18n.get("tool.shape.stretch_z"),sz,0.1f,5f);if(sz[0]!=sd.stretchZ){sd.stretchZ=sz[0];lastGizmoHash=0;}}}else{float[]sc={sd.stretchX};ImGui.sliderFloat(I18n.get("tool.shape.scale"),sc,0.1f,5f);if(sc[0]!=sd.stretchX){sd.stretchX=sd.stretchY=sd.stretchZ=sc[0];lastGizmoHash=0;}}
-        boolean spl=sd.splitAxes;if(ImGui.checkbox(I18n.get("tool.shape.split_axes"),spl))sd.splitAxes=!spl;
-        ImGui.separator();
-        if (sd.shapeMode != 7) {
-            boolean hl=sd.hollow;if(ImGui.checkbox(I18n.get("tool.shape.hollow"),hl))sd.hollow=!hl;
-            if(sd.hollow){int[]ht={sd.hollowThickness};ImGui.sliderInt(I18n.get("tool.shape.hollow_thickness"),ht,1,8);if(ht[0]!=sd.hollowThickness){sd.hollowThickness=ht[0];lastGizmoHash=0;}}
+        if (selectedIndex < 0 || selectedIndex >= shapes.size()) return;
+        var sd = shapes.get(selectedIndex);
+        if (ImGui.beginCombo("##shape", I18n.get(SHAPE_NAMES[sd.shapeMode]))) {
+            for (int i = 0; i < 12; i++) {
+                if (ImGui.selectable(I18n.get(SHAPE_NAMES[i]), sd.shapeMode == i)) {
+                    sd.shapeMode = i;
+                    lastGizmoHash = 0;
+                }
+            }
+            ImGui.endCombo();
         }
-        ImGui.separator();boolean v=keepOnExecute;if(ImGui.checkbox(I18n.get("tool.common.keep_execute"),v))keepOnExecute=!v;if(ImGui.isItemHovered())ImGuiSafe.setTooltip(I18n.get("tool.common.keep_tooltip"));
-        ImGui.separator();if(ImGui.collapsingHeader(I18n.get("tool.common.variant_select"))){boolean[]toggles={useSlabs,useStairs,useTrapdoors,usePistons,useWalls,usePanes,useDaylightDetectors};palette.renderImGui("shape",toggles);useSlabs=toggles[0];useStairs=toggles[1];useTrapdoors=toggles[2];usePistons=toggles[3];useWalls=toggles[4];usePanes=toggles[5];useDaylightDetectors=toggles[6];}
-        ImGui.separator();if(ImGui.collapsingHeader(I18n.get("tool.common.debug"))){ImGuiSafe.text(I18n.get("tool.common.candidates",debug.debugCandidate));ImGuiSafe.text(I18n.get("tool.common.interior")+": "+String.format("%,d",debug.debugInterior)+"  "+I18n.get("tool.common.edge")+": "+String.format("%,d",debug.debugEdge)+"  "+I18n.get("tool.common.air")+": "+String.format("%,d",debug.debugAir));ImGuiSafe.text(I18n.get("tool.common.hit",debug.debugHit));if(debug.debugCandidate>0){ImGui.sameLine();ImGuiSafe.textDisabled(String.format(I18n.get("tool.common.percent_fmt"),100.0*debug.debugHit/debug.debugCandidate,100.0*debug.debugEdge/debug.debugCandidate,100.0*debug.debugInterior/debug.debugCandidate));}ImGui.separator();ImGuiSafe.text(I18n.get("tool.common.classify_ms",debug.debugPreclassMs));ImGuiSafe.text(I18n.get("tool.common.match_ms",debug.debugMatchMs));ImGuiSafe.text(I18n.get("tool.common.total_ms",debug.debugPreclassMs+debug.debugMatchMs,debug.debugJavaMs));ImGuiSafe.text(I18n.get("tool.common.parallel",debug.debugThreadCount,debug.debugCoreCount));if(debug.debugEdge>0){float pe=(float)debug.debugMatchMs/debug.debugEdge;ImGuiSafe.textDisabled(String.format(I18n.get("tool.common.per_edge_ms"),pe));}}
+
+        // 核心参数（按类型常驻）
+        switch (sd.shapeMode) {
+            case 0 -> {
+                float[] rr = {sd.radius};
+                ImGui.sliderFloat(I18n.get("tool.shape.slider_radius"), rr, 0.5f, 16f);
+                if (rr[0] != sd.radius) { sd.radius = rr[0]; lastGizmoHash = 0; }
+                int[] ss = {sd.segments};
+                ImGui.sliderInt(I18n.get("tool.shape.slider_segments"), ss, 4, 128);
+                if (ss[0] != sd.segments) { sd.segments = ss[0]; lastGizmoHash = 0; }
+            }
+            case 3 -> {
+                float[] rr = {sd.radius};
+                ImGui.sliderFloat(I18n.get("tool.shape.slider_radius"), rr, 0.5f, 16f);
+                if (rr[0] != sd.radius) { sd.radius = rr[0]; lastGizmoHash = 0; }
+                float[] hh = {sd.height};
+                ImGui.sliderFloat(I18n.get("tool.shape.slider_height"), hh, 0.5f, 32f);
+                if (hh[0] != sd.height) { sd.height = hh[0]; lastGizmoHash = 0; }
+                int[] ss = {sd.segments};
+                ImGui.sliderInt(I18n.get("tool.shape.slider_segments"), ss, 4, 128);
+                if (ss[0] != sd.segments) { sd.segments = ss[0]; lastGizmoHash = 0; }
+            }
+            case 4 -> {
+                float[] rr = {sd.radius};
+                ImGui.sliderFloat(I18n.get("tool.shape.slider_radius"), rr, 0.5f, 16f);
+                if (rr[0] != sd.radius) { sd.radius = rr[0]; lastGizmoHash = 0; }
+                float[] ee = {sd.exponent};
+                ImGui.sliderFloat(I18n.get("tool.shape.slider_exponent"), ee, 0.1f, 10f);
+                if (ee[0] != sd.exponent) { sd.exponent = ee[0]; lastGizmoHash = 0; }
+                int[] ss = {sd.segments};
+                ImGui.sliderInt(I18n.get("tool.shape.slider_segments"), ss, 4, 128);
+                if (ss[0] != sd.segments) { sd.segments = ss[0]; lastGizmoHash = 0; }
+            }
+            case 5 -> {
+                float[] rr = {sd.radius};
+                ImGui.sliderFloat(I18n.get("tool.shape.slider_radius"), rr, 0.5f, 16f);
+                if (rr[0] != sd.radius) { sd.radius = rr[0]; lastGizmoHash = 0; }
+                float[] hh = {sd.height};
+                ImGui.sliderFloat(I18n.get("tool.shape.slider_height"), hh, 0.5f, 32f);
+                if (hh[0] != sd.height) { sd.height = hh[0]; lastGizmoHash = 0; }
+                float[] ee = {sd.exponent};
+                ImGui.sliderFloat(I18n.get("tool.shape.slider_exponent"), ee, 0.1f, 10f);
+                if (ee[0] != sd.exponent) { sd.exponent = ee[0]; lastGizmoHash = 0; }
+                int[] ss = {sd.segments};
+                ImGui.sliderInt(I18n.get("tool.shape.slider_segments"), ss, 4, 128);
+                if (ss[0] != sd.segments) { sd.segments = ss[0]; lastGizmoHash = 0; }
+            }
+            case 6 -> {
+                float[] rr = {sd.radius};
+                ImGui.sliderFloat(I18n.get("tool.shape.slider_radius"), rr, 0.5f, 16f);
+                if (rr[0] != sd.radius) { sd.radius = rr[0]; lastGizmoHash = 0; }
+                float[] hh = {sd.height};
+                ImGui.sliderFloat(I18n.get("tool.shape.slider_height"), hh, 0.5f, 32f);
+                if (hh[0] != sd.height) { sd.height = hh[0]; lastGizmoHash = 0; }
+                int[] ss = {sd.segments};
+                ImGui.sliderInt(I18n.get("tool.shape.slider_segments"), ss, 4, 64);
+                if (ss[0] != sd.segments) { sd.segments = ss[0]; lastGizmoHash = 0; }
+            }
+            case 7 -> {
+                float[] rr = {sd.radius};
+                ImGui.sliderFloat(I18n.get("tool.shape.slider_radius"), rr, 0.5f, 16f);
+                if (rr[0] != sd.radius) { sd.radius = rr[0]; lastGizmoHash = 0; }
+                float[] ir = {sd.innerRadius};
+                ImGui.sliderFloat(I18n.get("tool.shape.slider_inner_radius"), ir, 0.1f, 15f);
+                if (ir[0] != sd.innerRadius) { sd.innerRadius = ir[0]; lastGizmoHash = 0; }
+                float[] hh = {sd.height};
+                ImGui.sliderFloat(I18n.get("tool.shape.slider_height"), hh, 0.5f, 32f);
+                if (hh[0] != sd.height) { sd.height = hh[0]; lastGizmoHash = 0; }
+                int[] ss = {sd.segments};
+                ImGui.sliderInt(I18n.get("tool.shape.slider_segments"), ss, 4, 128);
+                if (ss[0] != sd.segments) { sd.segments = ss[0]; lastGizmoHash = 0; }
+            }
+            case 8 -> {
+                float[] bs = {sd.baseSize};
+                ImGui.sliderFloat(I18n.get("tool.shape.slider_base_size"), bs, 0.5f, 16f);
+                if (bs[0] != sd.baseSize) { sd.baseSize = bs[0]; lastGizmoHash = 0; }
+                float[] hh = {sd.height};
+                ImGui.sliderFloat(I18n.get("tool.shape.slider_height"), hh, 0.5f, 32f);
+                if (hh[0] != sd.height) { sd.height = hh[0]; lastGizmoHash = 0; }
+                int[] si = {sd.sides};
+                ImGui.sliderInt(I18n.get("tool.shape.slider_sides"), si, 3, 16);
+                if (si[0] != sd.sides) { sd.sides = si[0]; lastGizmoHash = 0; }
+            }
+            case 11 -> {
+                float[] R = {sd.ringMajorR};
+                ImGui.sliderFloat(I18n.get("tool.shape.slider_major_radius"), R, 1f, 16f);
+                if (R[0] != sd.ringMajorR) { sd.ringMajorR = R[0]; lastGizmoHash = 0; }
+                float[] r2 = {sd.ringMinorR};
+                ImGui.sliderFloat(I18n.get("tool.shape.slider_minor_radius"), r2, 0.2f, 8f);
+                if (r2[0] != sd.ringMinorR) { sd.ringMinorR = r2[0]; lastGizmoHash = 0; }
+                int[] rs = {sd.ringSegs};
+                ImGui.sliderInt(I18n.get("tool.shape.slider_ring_segments"), rs, 16, 64);
+                if (rs[0] != sd.ringSegs) { sd.ringSegs = rs[0]; lastGizmoHash = 0; }
+                int[] ts = {sd.ringTubeSegs};
+                ImGui.sliderInt(I18n.get("tool.shape.slider_tube_segments"), ts, 8, 32);
+                if (ts[0] != sd.ringTubeSegs) { sd.ringTubeSegs = ts[0]; lastGizmoHash = 0; }
+            }
+            case 12 -> {
+                float[] tr = {sd.coneTopR};
+                ImGui.sliderFloat(I18n.get("tool.shape.slider_top_radius"), tr, 0f, 8f);
+                if (tr[0] != sd.coneTopR) { sd.coneTopR = tr[0]; lastGizmoHash = 0; }
+                float[] br = {sd.coneBottomR};
+                ImGui.sliderFloat(I18n.get("tool.shape.slider_bottom_radius"), br, 1f, 16f);
+                if (br[0] != sd.coneBottomR) { sd.coneBottomR = br[0]; lastGizmoHash = 0; }
+                float[] h = {sd.height};
+                ImGui.sliderFloat(I18n.get("tool.shape.slider_height"), h, 1f, 16f);
+                if (h[0] != sd.height) { sd.height = h[0]; lastGizmoHash = 0; }
+                int[] cs = {sd.segments};
+                ImGui.sliderInt(I18n.get("tool.shape.slider_segments"), cs, 8, 64);
+                if (cs[0] != sd.segments) { sd.segments = cs[0]; lastGizmoHash = 0; }
+            }
+        }
+
+        // 高级（默认折叠，可配置隐藏）：旋转 / 拉伸 / 空心
+        if (MoreScriptConfig.isUiShowAdvanced()) {
+            ImGui.separator();
+            if (ImGui.collapsingHeader(I18n.get("tool.common.advanced"))) {
+                if (ImGui.collapsingHeader(I18n.get("tool.shape.rotation"))) {
+                    float[] pt2 = {sd.pitch};
+                    ImGui.sliderFloat(I18n.get("tool.shape.slider_pitch"), pt2, -180f, 180f);
+                    if (pt2[0] != sd.pitch) { sd.pitch = pt2[0]; lastGizmoHash = 0; }
+                    float[] yw2 = {sd.yaw};
+                    ImGui.sliderFloat(I18n.get("tool.shape.slider_yaw"), yw2, -180f, 180f);
+                    if (yw2[0] != sd.yaw) { sd.yaw = yw2[0]; lastGizmoHash = 0; }
+                    float[] rl = {sd.roll};
+                    ImGui.sliderFloat(I18n.get("tool.shape.slider_roll"), rl, -180f, 180f);
+                    if (rl[0] != sd.roll) { sd.roll = rl[0]; lastGizmoHash = 0; }
+                }
+                if (sd.splitAxes) {
+                    if (ImGui.collapsingHeader(I18n.get("tool.shape.per_axis"))) {
+                        float[] sx = {sd.stretchX};
+                        ImGui.sliderFloat(I18n.get("tool.shape.stretch_x"), sx, 0.1f, 5f);
+                        if (sx[0] != sd.stretchX) { sd.stretchX = sx[0]; lastGizmoHash = 0; }
+                        float[] sy = {sd.stretchY};
+                        ImGui.sliderFloat(I18n.get("tool.shape.stretch_y"), sy, 0.1f, 5f);
+                        if (sy[0] != sd.stretchY) { sd.stretchY = sy[0]; lastGizmoHash = 0; }
+                        float[] sz = {sd.stretchZ};
+                        ImGui.sliderFloat(I18n.get("tool.shape.stretch_z"), sz, 0.1f, 5f);
+                        if (sz[0] != sd.stretchZ) { sd.stretchZ = sz[0]; lastGizmoHash = 0; }
+                    }
+                } else {
+                    float[] sc = {sd.stretchX};
+                    ImGui.sliderFloat(I18n.get("tool.shape.scale"), sc, 0.1f, 5f);
+                    if (sc[0] != sd.stretchX) { sd.stretchX = sd.stretchY = sd.stretchZ = sc[0]; lastGizmoHash = 0; }
+                }
+                boolean spl = sd.splitAxes;
+                if (ImGui.checkbox(I18n.get("tool.shape.split_axes"), spl)) sd.splitAxes = !spl;
+
+                if (sd.shapeMode != 7) {
+                    boolean hl = sd.hollow;
+                    if (ImGui.checkbox(I18n.get("tool.shape.hollow"), hl)) sd.hollow = !hl;
+                    if (sd.hollow) {
+                        int[] ht = {sd.hollowThickness};
+                        ImGui.sliderInt(I18n.get("tool.shape.hollow_thickness"), ht, 1, 8);
+                        if (ht[0] != sd.hollowThickness) { sd.hollowThickness = ht[0]; lastGizmoHash = 0; }
+                    }
+                }
+            }
+        }
+
+        if (MoreScriptConfig.isUiShowKeepOnExecute()) {
+            ImGui.separator();
+            renderKeepOnExecuteCheckbox();
+        }
+
+        // 变体选择：折叠菜单 + 配置开关 + 色板由 VariantSelector 统一处理。
+        // 预设控件放在展开区**内部**（折叠时一并隐藏，与其他工具收起时的观感一致）。
+        renderVariantToggles("shape", () -> presetWidget.displayImGui());
+
+        if (MoreScriptConfig.isUiShowDebug() && ImGui.collapsingHeader(I18n.get("tool.common.debug"))) {
+            renderDebugSection(true);
+        }
+    }
+
+    @Override
+    protected String debugContextLine() {
+        if (selectedIndex < 0 || selectedIndex >= shapes.size()) return I18n.get("tool.shape.name");
+        var sd = shapes.get(selectedIndex);
+        return I18n.get("tool.shape.name") + " | " + I18n.get(SHAPE_NAMES[sd.shapeMode])
+            + " | " + I18n.get("tool.shape.slider_radius") + " " + String.format("%.1f", sd.radius);
     }
 
     @Override
     public UserAction.ActionResult callAction(UserAction action, Object data) {
         switch(action){case LEFT_MOUSE->{if(gizmoList.leftClick())return UserAction.ActionResult.USED_STOP;}
-        case RIGHT_MOUSE->{var hit=Tool.raycastBlock();if(hit!=null){gizmoList.addGizmo(Vec3d.ofCenter(hit.getBlockPos()));var sd=new ShapeData(selectedIndex>=0&&selectedIndex<shapes.size()?shapes.get(selectedIndex).shapeMode:0);shapes.add(sd);selectedIndex=shapes.size()-1;lastGizmoHash=0;}return UserAction.ActionResult.USED_STOP;}
-        case UNDO->{int b=gizmoList.getGizmos().size();gizmoList.undo();int a=gizmoList.getGizmos().size();if(a<b){if(shapes.size()>a){shapes.remove(a);lastGizmoHash=0;}syncGizmoList();return UserAction.ActionResult.USED_STOP;}}
-        case REDO->{int b=gizmoList.getGizmos().size();gizmoList.redo();int a=gizmoList.getGizmos().size();if(a>b){if(shapes.size()<a){shapes.add(new ShapeData(0));lastGizmoHash=0;}syncGizmoList();return UserAction.ActionResult.USED_STOP;}}
-        case DELETE->{if(selectedIndex>=0&&selectedIndex<shapes.size()){int gs=gizmoList.getGizmos().size();while(gizmoList.getGizmos().size()==gs)gizmoList.undo();shapes.remove(selectedIndex);lastGizmoHash=0;syncGizmoList();return UserAction.ActionResult.USED_STOP;}}
-        case ENTER->{var undoOp=new ShapeToolUndoOp(this);executeVoxel(undoOp);if(!keepOnExecute){while(!gizmoList.getGizmos().isEmpty())gizmoList.undo();shapes.clear();selectedIndex=-1;cachedFaces=null;cachedVertices=null;lastGizmoHash=0;}return UserAction.ActionResult.USED_STOP;}
+        case RIGHT_MOUSE->{var hit=Tool.raycastBlock();if(hit!=null){gizmoList.addGizmo(Vec3.atCenterOf(hit.getBlockPos()));var sd=new ShapeData(selectedIndex>=0&&selectedIndex<shapes.size()?shapes.get(selectedIndex).shapeMode:0);shapes.add(sd);selectedIndex=shapes.size()-1;onGizmosChanged();}return UserAction.ActionResult.USED_STOP;}
+        // UNDO/REDO/DELETE 全部走基类：真的改动了才消费事件，否则落到末尾的 NOT_HANDLED，
+        // 交给 Axiom 撤销世界修改（并触发 ShapeToolUndoOp 还原控制点与形状参数）。
+        //
+        // 老实现用「前后 size 比较」当判据：拖动控制点产生的是 MoveGizmo，撤销它 size 不变，
+        // 于是里层的 gizmoList.undo() 已经执行、外层却返回 NOT_HANDLED，Axiom 接着又撤一次
+        // 世界修改 —— 一次 Ctrl+Z 撤掉了两样东西。
+        case UNDO->{if(undoGizmos()){syncShapesToGizmos();return UserAction.ActionResult.USED_STOP;}}
+        case REDO->{if(redoGizmos()){syncShapesToGizmos();return UserAction.ActionResult.USED_STOP;}}
+        // 删除「UI 里选中的那一个」：先把 GizmoList 的选中项对准 selectedIndex 再删，然后同步
+        // 移除对应的 ShapeData。老实现删的是「最后添加的那个」控制点、却从 shapes 里删
+        // selectedIndex 那一项，两者会错位；而且 while(size==gs) undo() 在历史为空时是死循环。
+        case DELETE->{if(selectedIndex>=0&&selectedIndex<shapes.size()){gizmoList.setActiveGizmo(selectedIndex);if(deleteGizmo()){shapes.remove(selectedIndex);syncShapesToGizmos();return UserAction.ActionResult.USED_STOP;}}}
+        case ENTER->{if(executeVoxel(new ShapeToolUndoOp())){if(keepOnExecute){dropGizmoHistory();}else{clearGizmosAndHistory();shapes.clear();selectedIndex=-1;}}return UserAction.ActionResult.USED_STOP;}
         default->{return UserAction.ActionResult.NOT_HANDLED;}}
         return UserAction.ActionResult.NOT_HANDLED;
     }
 
-    @Override public void reset() { cachedFaces=null;cachedVertices=null;lastGizmoHash=0; }
+    @Override public void reset() { onGizmosChanged(); }
 
-    private static class ShapeToolUndoOp implements AdditionalUndoOperation {
-        private final List<Vec3d> gizmoSnap; private final List<ShapeData> shapesSnap; private final int selectedIdx;
-        ShapeToolUndoOp(ShapeTool tool) {
-            this.gizmoSnap=new ArrayList<>(); for(var g:tool.gizmoList.getGizmos())this.gizmoSnap.add(g.getInterpPosition());
-            this.shapesSnap=new ArrayList<>();
-            for(var s:tool.shapes){ShapeData copy=new ShapeData(s.shapeMode);copy.radius=s.radius;copy.height=s.height;copy.exponent=s.exponent;copy.innerRadius=s.innerRadius;copy.capHeight=s.capHeight;copy.baseSize=s.baseSize;copy.sides=s.sides;copy.segments=s.segments;copy.ringMajorR=s.ringMajorR;copy.ringMinorR=s.ringMinorR;copy.ringSegs=s.ringSegs;copy.ringTubeSegs=s.ringTubeSegs;copy.coneTopR=s.coneTopR;copy.coneBottomR=s.coneBottomR;copy.pitch=s.pitch;copy.yaw=s.yaw;copy.roll=s.roll;copy.stretchX=s.stretchX;copy.stretchY=s.stretchY;copy.stretchZ=s.stretchZ;copy.splitAxes=s.splitAxes;copy.hollow=s.hollow;copy.hollowThickness=s.hollowThickness;this.shapesSnap.add(copy);}
-            this.selectedIdx=tool.selectedIndex;
+    /**
+     * 撤销世界修改时恢复形状的控制点与全部形状参数。
+     *
+     * <p>控制点由基类 {@link GizmoSnapshotUndoOp} 统一快照与重建（不再走
+     * {@code ToolManager.getCurrentTool()}，切走工具后撤销一样能还原）；这里只补形状参数。
+     */
+    private class ShapeToolUndoOp extends GizmoSnapshotUndoOp {
+        private final List<ShapeData> shapesSnap;
+        private final int selectedIdx;
+
+        ShapeToolUndoOp() {
+            super();
+            this.shapesSnap = new ArrayList<>();
+            for (var s : shapes) {
+                ShapeData copy = new ShapeData(s.shapeMode);
+                copy.radius = s.radius; copy.height = s.height; copy.exponent = s.exponent;
+                copy.innerRadius = s.innerRadius; copy.capHeight = s.capHeight; copy.baseSize = s.baseSize;
+                copy.sides = s.sides; copy.segments = s.segments;
+                copy.ringMajorR = s.ringMajorR; copy.ringMinorR = s.ringMinorR;
+                copy.ringSegs = s.ringSegs; copy.ringTubeSegs = s.ringTubeSegs;
+                copy.coneTopR = s.coneTopR; copy.coneBottomR = s.coneBottomR;
+                copy.pitch = s.pitch; copy.yaw = s.yaw; copy.roll = s.roll;
+                copy.stretchX = s.stretchX; copy.stretchY = s.stretchY; copy.stretchZ = s.stretchZ;
+                copy.splitAxes = s.splitAxes; copy.hollow = s.hollow; copy.hollowThickness = s.hollowThickness;
+                this.shapesSnap.add(copy);
+            }
+            this.selectedIdx = selectedIndex;
         }
-        public void perform(){var t=ToolManager.getCurrentTool();if(t instanceof ShapeTool st){while(!st.gizmoList.getGizmos().isEmpty())st.gizmoList.undo();for(Vec3d p:gizmoSnap)st.gizmoList.addGizmo(p);st.shapes.clear();st.shapes.addAll(shapesSnap);st.selectedIndex=selectedIdx;st.lastGizmoHash=0;st.cachedFaces=null;st.cachedVertices=null;}}
+
+        @Override
+        protected void restoreToolState() {
+            shapes.clear();
+            shapes.addAll(shapesSnap);
+            selectedIndex = selectedIdx;
+        }
     }
 }

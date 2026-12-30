@@ -12,8 +12,8 @@ import java.io.IOException;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -61,11 +61,12 @@ public class LuaBootstrapper {
             importAllRecursively(globals, scriptsDir);
             return;
         }
-        String[] parts = path.split("\\.");
-        if (parts[parts.length - 1].equals("*")) {
-            String[] pathParts = new String[parts.length - 1];
-            System.arraycopy(parts, 0, pathParts, 0, parts.length - 1);
-            String joined = String.join("/", pathParts);
+        String[] parts = com.morescript.lua.LuaImportResolver.importParts(path);
+        if (parts.length == 0) {
+            throw new LuaError("import: invalid path '" + path + "'");
+        }
+        if (path.endsWith("*")) {
+            String joined = com.morescript.lua.LuaImportResolver.joinPath(parts);
             Path resolved = scriptsDir.resolve(joined);
             if (Files.isDirectory(resolved)) {
                 importAllFilesInDir(globals, resolved);
@@ -78,17 +79,16 @@ public class LuaBootstrapper {
             }
             return;
         }
-        String joined = String.join("/", parts);
+        String joined = com.morescript.lua.LuaImportResolver.joinPath(parts);
         Path asFile = scriptsDir.resolve(joined + ".lua");
         if (Files.exists(asFile)) {
             loadLuaFile(globals, asFile);
             return;
         }
         if (parts.length >= 2) {
-            String[] fileParts = new String[parts.length - 1];
-            System.arraycopy(parts, 0, fileParts, 0, parts.length - 1);
+            String[] fileParts = Arrays.copyOf(parts, parts.length - 1);
             String funcName = parts[parts.length - 1];
-            String fileJoined = String.join("/", fileParts);
+            String fileJoined = com.morescript.lua.LuaImportResolver.joinPath(fileParts);
             Path file = scriptsDir.resolve(fileJoined + ".lua");
             if (!Files.exists(file)) {
                 throw new LuaError("import: file not found '" + path + "'");
@@ -149,7 +149,7 @@ public class LuaBootstrapper {
     }
 
     public static Path getScriptsDir() {
-        return Paths.get("config", "morescript", "scripts").toAbsolutePath();
+        return com.morescript.lua.LuaImportResolver.scriptsDir();
     }
 
     // ---- Print wrapper ----
@@ -165,9 +165,9 @@ public class LuaBootstrapper {
                     sb.append(args.arg(i).tojstring());
                 }
                 outputSink.onOutput(sb.toString());
-                var player = net.minecraft.client.MinecraftClient.getInstance().player;
+                var player = net.minecraft.client.Minecraft.getInstance().player;
                 if (player != null) {
-                    player.sendMessage(net.minecraft.text.Text.literal(sb.toString()), false);
+                    player.sendSystemMessage(net.minecraft.network.chat.Component.literal(sb.toString()));
                 }
                 if (originalPrint != null && !originalPrint.isnil()) {
                     return originalPrint.invoke(args);

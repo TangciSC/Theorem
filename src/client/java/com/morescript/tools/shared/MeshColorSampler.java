@@ -1,6 +1,7 @@
 package com.morescript.tools.shared;
 
 import com.github.quickhull3d.Point3d;
+import com.mojang.blaze3d.vertex.MeshData;
 import com.morescript.tools.ObjParser;
 
 import java.util.ArrayList;

@@ -1,79 +1,68 @@
 package com.morescript.tools;
 
 import java.util.*;
+import com.mojang.blaze3d.vertex.MeshData;
+import net.minecraft.world.InteractionResult;
 
 import com.moulberry.axiom.UserAction;
 import com.moulberry.axiom.render.AxiomWorldRenderContext;
-import com.moulberry.axiom.render.regions.ChunkedBlockRegion;
-import com.moulberry.axiom.restrictions.AxiomPermission;
 import com.moulberry.axiom.tools.Tool;
-import com.moulberry.axiom.tools.ToolManager;
-import com.moulberry.axiom.tools.modelling.GizmoList;
 import com.moulberry.axiom.world_modification.undo.AdditionalUndoOperation;
-import com.moulberry.axiom.utils.RegionHelper;
 
 import com.github.quickhull3d.Point3d;
 
 import com.morescript.tools.shared.BlockColorPalette;
 import com.morescript.tools.shared.MeshColorSampler;
 import com.morescript.tools.shared.TextureColorResolver;
-import com.morescript.tools.shared.VoxelBlockStates;
+import com.morescript.tools.shared.VariantOptions;
 import com.morescript.tools.shared.VoxelizationHelper;
 import com.morescript.tools.shared.WireframeUtils;
 import com.morescript.i18n.I18n;
 import com.morescript.ide.MoreScriptConfig;
 import com.morescript.ide.MoreScriptIDE;
 
-import com.morescript.tools.shared.ImGuiSafe;
+import com.morescript.ui.ImGuiSafe;
 import imgui.moulberry92.ImGui;
 
-import net.minecraft.block.BlockState;
-import net.minecraft.block.Blocks;
-import net.minecraft.nbt.NbtCompound;
-import net.minecraft.util.math.Vec3d;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.world.phys.Vec3;
 
-public class ImportTool implements Tool {
-
-    private final GizmoList gizmoList = new GizmoList();
-    private final char iconChar;
+public class ImportTool extends AbstractVoxelTool {
 
     public ImportTool(char iconChar) {
-        this.iconChar = iconChar;
+        super(iconChar);
     }
-
-    private int lastGizmoHash;
-    private Point3d[] cachedVertices;
-    private int[][] cachedFaces;
 
     private String selectedFile = "";
     private ObjParser.MeshData rawMesh;
     private List<String> fileList = new ArrayList<>();
 
-    private boolean keepOnExecute;
+    /** 边集缓存：边只依赖模型面/对角线（与顶点位置无关），换模型前无需重算。 */
+    private Set<Long> cachedEdgeSet;
+    private Object cachedEdgeMesh;
+    private int[][] cachedEdgeFaces;
+
+    /**
+     * 线框预览边数上限：MB 级模型（百万顶点）的边集会膨胀到数百万条，
+     * 展开成顶点后远超 MC BufferBuilder 的 16,777,215 上限，还会让首帧卡死。
+     * 超过上限时按均匀步长抽稀预览（体素化仍用完整网格，不受影响）。
+     */
+    /** 预览边数上限改为配置项（0/负数由 config 钳制），见 {@link #previewEdgeLimit()}。 */
+    private boolean previewCapped;
+    /** 网格重建版本号：唯一反映 cachedVertices 内容变化（比每帧遍历百万顶点做哈希便宜）。 */
+    private long meshRevision;
+
     private float stretchX = 1.0f;
     private float stretchY = 1.0f;
     private float stretchZ = 1.0f;
     private float yaw = 0f;
     private float pitch = 0f;
     private float roll = 0f;
-    private boolean useSlabs = true;
-    private boolean useStairs = true;
-    private boolean useTrapdoors = true;
-    private boolean usePistons = true;
-    private boolean useWalls = true;
-    private boolean usePanes = true;
-    private boolean useDaylightDetectors = true;
     private boolean useTextureColoring = false;
 
-    private final VoxelizationHelper.Result debug = new VoxelizationHelper.Result();
-
     @Override public String name() { return I18n.get("tool.import.name"); }
-    @Override public char iconChar() { return this.iconChar; }
-    @Override public String keybindId() { return null; }
-    @Override public int defaultKeybind() { return 0; }
-    @Override public EnumSet<AxiomPermission> requiredPermissions() { return EnumSet.of(AxiomPermission.TOOL); }
-    @Override public void writeSettings(NbtCompound tag) {}
-    @Override public void loadSettings(NbtCompound tag) {}
+    @Override public void writeSettings(CompoundTag tag) {}
+    @Override public void loadSettings(CompoundTag tag) {}
 
     private void rotatePoint(Point3d p) {
         if (yaw == 0f && pitch == 0f && roll == 0f) return;
@@ -108,14 +97,83 @@ public class ImportTool implements Tool {
         if (cachedFaces == null || cachedVertices == null) return;
 
         Set<Long> diagonals = rawMesh != null ? rawMesh.diagonalEdges : Collections.emptySet();
-        Set<Long> edges = WireframeUtils.extractEdges(cachedFaces, diagonals);
-        WireframeUtils.renderEdges(ctx, cachedVertices, edges, 0, 1, 0);
+        Set<Long> edges = cachedEdges(diagonals);
+        if (edges.isEmpty()) return;
+        WireframeUtils.renderThickEdgesWithKey(ctx, cachedVertices, edges,
+            0f, 1f, 0f, 0.35f, 2.0f,
+            com.morescript.ide.MoreScriptConfig.isWireframeCrossLines(),
+            com.morescript.ide.MoreScriptConfig.isWireframeRainbow(),
+            com.morescript.ide.MoreScriptConfig.isRainbowPerEdge(),
+            com.morescript.ide.MoreScriptConfig.getRainbowSpeed(),
+            wireframeCacheKey(edges));
+    }
+
+    /** 便宜但充分的缓存 key：模型身份 + 定位/拉伸/旋转 + 边集规模。 */
+    private long wireframeCacheKey(Set<Long> edges) {
+        long h = 0x9E3779B97F4A7C15L;
+        h = mixKey(h, System.identityHashCode(rawMesh));
+        h = mixKey(h, meshRevision);
+        h = mixKey(h, edges.size());
+        h = mixKey(h, previewCapped ? 1 : 0);
+        return h;
+    }
+
+    private static long mixKey(long h, long v) {
+        long z = h ^ (v + 0x9E3779B97F4A7C15L);
+        z ^= z >>> 30; z *= 0xBF58476D1CE4E5B9L;
+        z ^= z >>> 27; z *= 0x94D049BB133111EBL;
+        z ^= z >>> 31;
+        return z;
+    }
+
+    /** 边集按模型缓存：旧实现每帧重新 extractEdges（new HashSet + 每边装箱），模型越大越卡。 */
+    private Set<Long> cachedEdges(Set<Long> diagonals) {
+        Object mesh = rawMesh;
+        if (cachedEdgeSet == null || cachedEdgeMesh != mesh || cachedEdgeFaces != cachedFaces) {
+            cachedEdgeMesh = mesh;
+            cachedEdgeFaces = cachedFaces;
+            previewCapped = false;
+            cachedEdgeSet = extractPreviewEdges(cachedFaces, diagonals);
+        }
+        return cachedEdgeSet;
+    }
+
+    private static int previewEdgeLimit() {
+        return Math.max(1000, com.morescript.ide.MoreScriptConfig.getImportPreviewEdgeLimit());
+    }
+
+    /** 大模型线框抽稀：按均匀步长取边，内存/顶点数都有上界；体素化仍用完整网格。 */
+    private Set<Long> extractPreviewEdges(int[][] faces, Set<Long> diagonals) {
+        if (faces == null || faces.length == 0) return Collections.emptySet();
+        long estimated = (long) faces.length * 3L;
+        int limit = previewEdgeLimit();
+        int stride = (int) Math.max(1L, estimated / limit);
+        Set<Long> edges = new HashSet<>(Math.min(limit * 2, 1 << 18));
+        long seen = 0;
+        outer:
+        for (int[] face : faces) {
+            for (int k = 0; k < face.length; k++) {
+                int a = face[k], b = face[(k + 1) % face.length];
+                long key = WireframeUtils.encodeEdge(a, b);
+                if (diagonals != null && diagonals.contains(key)) continue;
+                if ((seen++ % stride) != 0) continue;
+                edges.add(key);
+                if (edges.size() >= limit) {
+                    previewCapped = true;
+                    break outer;
+                }
+            }
+        }
+        if (estimated > (long) limit) previewCapped = true;
+        return edges;
     }
 
     private void computeMesh() {
         if (rawMesh == null) { cachedFaces = null; cachedVertices = null; return; }
         int hash = gizmoHash() ^ Float.floatToIntBits(stretchX) ^ Float.floatToIntBits(stretchY) ^ Float.floatToIntBits(stretchZ);
         if (hash == lastGizmoHash && cachedFaces != null) return;
+        // 拖动定位点 / 拖 stretch、旋转滑块时 hash 每帧变化：限频重建，避免整模型顶点每帧重算
+        if (!meshThrottle.allow()) return;
         lastGizmoHash = hash;
 
         var gizmos = gizmoList.getGizmos();
@@ -135,6 +193,7 @@ public class ImportTool implements Tool {
 
         cachedVertices = vs;
         cachedFaces = rawMesh.faces;
+        meshRevision++;
     }
 
     private int gizmoHash() {
@@ -152,9 +211,16 @@ public class ImportTool implements Tool {
         executeVoxel(null);
     }
 
-    private void executeVoxel(AdditionalUndoOperation undoOp) {
+    /**
+     * 体素化并写入世界。
+     *
+     * @return 是否真的写入了世界；{@code false} 表示网格还没就绪或原生结果为空，
+     *         调用方**不应**把它当成一次成功的执行去清空控制点。
+     */
+    private boolean executeVoxel(AdditionalUndoOperation undoOp) {
+        meshThrottle.reset();   // 执行必须用最新参数生成的网格，不能被节流挡在旧网格上
         computeMesh();
-        if (cachedFaces == null || cachedVertices == null) return;
+        if (cachedFaces == null || cachedVertices == null) return false;
 
         VoxelizationHelper.BlockResolver resolver = null;
         if (useTextureColoring && rawMesh != null && rawMesh.hasColorData()) {
@@ -170,12 +236,12 @@ public class ImportTool implements Tool {
             }
         }
 
-        VoxelizationHelper.executeVoxel(
+        // 非 null 表示原生真的产出了方块并已提交（结果无效 / 结果为空都是 null）。
+        return VoxelizationHelper.executeVoxel(
             cachedVertices, cachedFaces,
-            false, useSlabs, useStairs, useTrapdoors, usePistons, useWalls, usePanes,
-            useDaylightDetectors,
-            "ImportTool", debug, resolver, undoOp
-        );
+            false, variants,
+            debug, resolver, undoOp
+        ) != null;
     }
 
     @Override
@@ -186,8 +252,10 @@ public class ImportTool implements Tool {
         if (n == 0) ImGuiSafe.textDisabled(I18n.get("tool.import.hint_place_center"));
         if (n > 0) {
             if (ImGui.button(I18n.get("tool.common.clear_points"))) {
-                while (!gizmoList.getGizmos().isEmpty()) gizmoList.undo();
-                cachedFaces = null; cachedVertices = null;
+                // 统一走基类的可撤销清空：一条 (SetGizmos, ClearGizmos) 历史，Ctrl+Z 可整体恢复。
+                // 旧的 while(undo) 会逐个回退、把历史游标推回栈底并留下脏 redo 记录，
+                // 想撤回来得按 N 下。（改名/改语义与 LineTool、ModellingTool 的同一个按钮对齐）
+                clearGizmosUndoably();
             }
         }
         ImGui.separator();
@@ -208,7 +276,7 @@ public class ImportTool implements Tool {
                         if (!f.equals(selectedFile)) {
                             selectedFile = f;
                             try {
-                                rawMesh = ObjParser.parse(java.nio.file.Paths.get("config", "morescript", "models", f));
+                                rawMesh = ObjParser.parse(java.nio.file.Paths.get("config", "morescript", "assets", "models", f));
                             } catch (Exception e) {
                                 rawMesh = null;
                                 MoreScriptIDE.addOutput(I18n.get("tool.import.load_failed", e.getMessage()));
@@ -224,6 +292,9 @@ public class ImportTool implements Tool {
 
         if (rawMesh != null) {
             ImGuiSafe.textDisabled(I18n.get("tool.import.mesh_info", rawMesh.vertices.length, rawMesh.faces.length));
+            if ((long) rawMesh.faces.length * 3L > previewEdgeLimit()) {
+                ImGuiSafe.textDisabled(I18n.get("tool.import.preview_capped", previewEdgeLimit()));
+            }
         }
 
         float[] sx = {stretchX};
@@ -247,29 +318,22 @@ public class ImportTool implements Tool {
         if (rl[0] != roll) { roll = rl[0]; lastGizmoHash = 0; }
 
         ImGui.separator();
-        boolean keepV = keepOnExecute;
-        if (ImGui.checkbox(I18n.get("tool.common.keep_execute"), keepV)) keepOnExecute = !keepV;
-        if (ImGui.isItemHovered()) ImGuiSafe.setTooltip(I18n.get("tool.common.keep_tooltip"));
+        renderKeepOnExecuteCheckbox();
         ImGui.separator();
-        ImGuiSafe.textDisabled(I18n.get("tool.common.variant_select"));
-        boolean us2 = useSlabs;
-        if (ImGui.checkbox(I18n.get("tool.common.use_slabs"), us2)) useSlabs = !us2;
-        us2 = useStairs;
-        if (ImGui.checkbox(I18n.get("tool.common.use_stairs"), us2)) useStairs = !us2;
-        us2 = useTrapdoors;
-        if (ImGui.checkbox(I18n.get("tool.common.use_trapdoors"), us2)) useTrapdoors = !us2;
-        us2 = usePistons;
-        if (ImGui.checkbox(I18n.get("tool.common.use_pistons"), us2)) usePistons = !us2;
-        us2 = useWalls;
-        if (ImGui.checkbox(I18n.get("tool.common.use_walls"), us2)) useWalls = !us2;
-        us2 = usePanes;
-        if (ImGui.checkbox(I18n.get("tool.common.use_panes"), us2)) usePanes = !us2;
-        boolean udd = useDaylightDetectors;
-        if (ImGui.checkbox(I18n.get("tool.common.use_daylight_detectors"), udd)) useDaylightDetectors = !udd;
+
+        // 变体选择：折叠菜单 + 配置开关 + 色板由 VariantSelector 统一处理。
+        //
+        // 此前这里是手写的 7 个 checkbox，与基类提供的 renderVariantToggles 并存，差异：
+        //   · 不受 uiShowVariant 配置控制（用户关不掉）
+        //   · 没有折叠菜单（直接平铺，与其他工具观感不一致）
+        //   · 没有色板（其他工具能用颜色快速挑变体）
+        //   · 文案是「使用台阶」，其他工具是「台阶」
+        //   · 类别列表硬编码在本类，与 VariantOptions 的位序靠"顺序一致"维系
+        renderVariantToggles("import");
         ImGui.separator();
         boolean colorAvailable = rawMesh != null && rawMesh.hasColorData();
         if (colorAvailable) {
-            us2 = useTextureColoring;
+            boolean us2 = useTextureColoring;
             if (ImGui.checkbox(I18n.get("tool.import.texture_coloring"), us2)) useTextureColoring = !us2;
             if (ImGui.isItemHovered()) ImGuiSafe.setTooltip(I18n.get("tool.import.texture_coloring_tooltip"));
         } else if (rawMesh != null) {
@@ -277,7 +341,7 @@ public class ImportTool implements Tool {
         }
         if (rawMesh != null && rawMesh.warnings != null) {
             for (String w : rawMesh.warnings) {
-                ImGuiSafe.textDisabled("⚠ " + w);
+                ImGuiSafe.textDisabled("鈿?" + w);
             }
         }
         ImGui.separator();
@@ -309,34 +373,30 @@ public class ImportTool implements Tool {
         switch (action) {
             case LEFT_MOUSE -> { if (gizmoList.leftClick()) return UserAction.ActionResult.USED_STOP; }
             case RIGHT_MOUSE -> {
-                while (!gizmoList.getGizmos().isEmpty()) gizmoList.undo();
+                // 本工具只保留一个定位点：整组清空并丢弃历史。等价旧的 while(undo)，
+                // 但不会留下脏 redo 记录，也不会把历史指针停在栈底。
+                clearGizmosAndHistory();
                 var hit = Tool.raycastBlock();
-                if (hit != null) { gizmoList.addGizmo(Vec3d.ofCenter(hit.getBlockPos())); lastGizmoHash = 0; }
+                if (hit != null) { gizmoList.addGizmo(Vec3.atCenterOf(hit.getBlockPos())); lastGizmoHash = 0; }
                 return UserAction.ActionResult.USED_STOP;
             }
-            case UNDO -> {
-                if (!gizmoList.getGizmos().isEmpty()) {
-                    gizmoList.undo(); lastGizmoHash = 0;
-                    return UserAction.ActionResult.USED_STOP;
-                }
-            }
-            case REDO -> {
-                if (gizmoList.redo()) { lastGizmoHash = 0;
-                    return UserAction.ActionResult.USED_STOP;
-                }
-            }
-            case DELETE -> {
-                if (!gizmoList.getGizmos().isEmpty()) {
-                    gizmoList.delete(); lastGizmoHash = 0;
-                    return UserAction.ActionResult.USED_STOP;
-                }
-            }
+            // UNDO/REDO/DELETE 一律「真的改动了才消费事件」：返回 false 时落到方法末尾的
+            // NOT_HANDLED，交给 Axiom 撤销世界修改。此前用 !isEmpty() 当判断依据 ——
+            // 控制点还在但历史已空时会把 Ctrl+Z 吞掉，世界修改也就撤不掉。
+            case UNDO -> { if (undoGizmos()) return UserAction.ActionResult.USED_STOP; }
+            case REDO -> { if (redoGizmos()) return UserAction.ActionResult.USED_STOP; }
+            case DELETE -> { if (deleteGizmo()) return UserAction.ActionResult.USED_STOP; }
             case ENTER -> {
-                var undoOp = new ImportToolUndoOp(this);
-                executeVoxel(undoOp);
-                if (!keepOnExecute) {
-                    while (!gizmoList.getGizmos().isEmpty()) gizmoList.undo();
-                    cachedFaces = null; cachedVertices = null; lastGizmoHash = 0;
+                // 只有真的写入了世界才清控制点：没执行成功时（网格未就绪 / 结果为空）
+                // 控制点原样留着，用户不用重新摆一遍。
+                if (executeVoxel(new ImportToolUndoOp())) {
+                    if (keepOnExecute) {
+                        // 保留控制点供再次执行，但「添加控制点」的历史已经用完了，一并丢掉，
+                        // 否则 Ctrl+Z 会先去回退控制点，要按 N+1 次才能撤销这次世界修改。
+                        dropGizmoHistory();
+                    } else {
+                        clearGizmosAndHistory();
+                    }
                 }
                 return UserAction.ActionResult.USED_STOP;
             }
@@ -347,30 +407,17 @@ public class ImportTool implements Tool {
 
     @Override
     public void reset() {
-        cachedFaces = null; cachedVertices = null; lastGizmoHash = 0;
+        // 统一走基类的缓存作废（reset 只重置缓存，不清控制点 —— 与改动前语义一致）
+        onGizmosChanged();
     }
 
-    private static class ImportToolUndoOp implements AdditionalUndoOperation {
-        private final Vec3d gizmoPos;
-
-        ImportToolUndoOp(ImportTool tool) {
-            if (!tool.gizmoList.getGizmos().isEmpty()) {
-                var g = tool.gizmoList.getGizmos().get(0);
-                this.gizmoPos = g.getInterpPosition();
-            } else {
-                this.gizmoPos = null;
-            }
-        }
-
-        public void perform() {
-            var t = ToolManager.getCurrentTool();
-            if (t instanceof ImportTool it && gizmoPos != null) {
-                while (!it.gizmoList.getGizmos().isEmpty()) it.gizmoList.undo();
-                it.gizmoList.addGizmo(gizmoPos);
-                it.lastGizmoHash = 0;
-                it.cachedFaces = null;
-                it.cachedVertices = null;
-            }
-        }
+    /**
+     * 撤销世界修改时把定位点还原。
+     *
+     * <p>控制点的快照与重建由基类 {@link GizmoSnapshotUndoOp} 统一处理（顺带修掉了旧实现
+     * 「只存第一个点」「走 ToolManager.getCurrentTool()，切走工具就不还原」和
+     * 「while(undo) 把历史搅乱」三个问题）；本工具没有控制点以外的状态要恢复。
+     */
+    private class ImportToolUndoOp extends GizmoSnapshotUndoOp {
     }
 }

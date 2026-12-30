@@ -17,7 +17,7 @@ public final class I18n {
     private static final Gson GSON = new Gson();
     private static final Map<String, String> translations = new HashMap<>();
     private static final Map<String, String> fallback = new HashMap<>();
-    private static String currentLang = "zh_cn";
+    private static String currentLang = "en_us";
 
     private I18n() {}
 

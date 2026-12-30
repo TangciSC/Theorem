@@ -4,12 +4,12 @@ import java.util.ArrayDeque;
 import java.util.HashMap;
 import java.util.HashSet;
 
-import com.morescript.exec.ScriptStagingRegion;
+import com.morescript.staging.ScriptStagingRegion;
 
-import net.minecraft.block.Block;
-import net.minecraft.block.BlockState;
-import net.minecraft.client.MinecraftClient;
-import net.minecraft.util.math.BlockPos;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.client.Minecraft;
+import net.minecraft.core.BlockPos;
 
 import org.luaj.vm2.Globals;
 import org.luaj.vm2.LuaError;
@@ -25,18 +25,17 @@ public class MiscApi {
         new BlockPos(0, 0, 1), new BlockPos(0, 0, -1)
     };
 
-    private static int lookupBlock(int x, int y, int z) {
-        var world = MinecraftClient.getInstance().world;
+    private static int lookupBlock(ScriptStagingRegion staging, int x, int y, int z) {
+        var world = Minecraft.getInstance().level;
         if (world == null) return 0;
-        var staging = ScriptStagingRegion.getCurrent();
         if (staging != null) {
-            var staged = staging.getStaged(new BlockPos(x, y, z));
-            if (staged != null) return Block.getRawIdFromState(staged);
+            var staged = staging.getStaged(x, y, z);
+            if (staged != null) return Block.getId(staged);
         }
-        return Block.getRawIdFromState(world.getBlockState(new BlockPos(x, y, z)));
+        return Block.getId(world.getBlockState(new BlockPos(x, y, z)));
     }
 
-    public static void register(Globals globals) {
+    public static void register(Globals globals, ScriptStagingRegion staging) {
         globals.set("closeGaps", new VarArgFunction() {
             @Override
             public Varargs invoke(Varargs args) {
@@ -55,7 +54,6 @@ public class MiscApi {
                 int minY = Math.min(y1, y2), maxY = Math.max(y1, y2);
                 int minZ = Math.min(z1, z2), maxZ = Math.max(z1, z2);
 
-                var staging = ScriptStagingRegion.getCurrent();
                 int totalFilled = 0;
 
                 for (int iter = 0; iter < iterations; iter++) {
@@ -64,7 +62,7 @@ public class MiscApi {
                         for (int x = minX; x <= maxX; x++) {
                             for (int z = minZ; z <= maxZ; z++) {
                                 var pos = new BlockPos(x, y, z);
-                                grid.put(pos, lookupBlock(x, y, z));
+                                grid.put(pos, lookupBlock(staging, x, y, z));
                             }
                         }
                     }
@@ -157,7 +155,6 @@ public class MiscApi {
                 int minY = Math.min(y1, y2), maxY = Math.max(y1, y2);
                 int minZ = Math.min(z1, z2), maxZ = Math.max(z1, z2);
 
-                var staging = ScriptStagingRegion.getCurrent();
                 int totalRemoved = 0;
 
                 for (int iter = 0; iter < iterations; iter++) {
@@ -166,7 +163,7 @@ public class MiscApi {
                         for (int x = minX; x <= maxX; x++) {
                             for (int z = minZ; z <= maxZ; z++) {
                                 var pos = new BlockPos(x, y, z);
-                                grid.put(pos, lookupBlock(x, y, z));
+                                grid.put(pos, lookupBlock(staging, x, y, z));
                             }
                         }
                     }
@@ -231,10 +228,9 @@ public class MiscApi {
                 int sz = args.arg(3).checkint();
                 int targetBlock = args.arg(4).checkint();
 
-                int sourceBlock = lookupBlock(sx, sy, sz);
+                int sourceBlock = lookupBlock(staging, sx, sy, sz);
                 if (sourceBlock == targetBlock) return LuaValue.valueOf(0);
 
-                var staging = ScriptStagingRegion.getCurrent();
                 var visited = new HashSet<BlockPos>();
                 var queue = new ArrayDeque<BlockPos>();
                 var start = new BlockPos(sx, sy, sz);
@@ -257,7 +253,7 @@ public class MiscApi {
                         var nb = new BlockPos(nx, ny, nz);
                         if (visited.contains(nb)) continue;
 
-                        if (lookupBlock(nx, ny, nz) == sourceBlock) {
+                        if (lookupBlock(staging, nx, ny, nz) == sourceBlock) {
                             visited.add(nb);
                             queue.add(nb);
                         }

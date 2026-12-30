@@ -1,8 +1,19 @@
 [workspace]
 resolver = "2"
 members = [
+    # 计算内核（无 FFI，纯逻辑）
+    "variant_core",
     "noise_lib",
-    "noise_jni",
     "voxel_lib",
-    "voxel_jni",
+    "voxel_gpu",
+    "metaball_lib",
+    "color_lib",
+    "patina_lib",
+    "aetherflow_lib",
+    "magnet_lib",
+    "voxelshader_lib",
+    # 唯一的生产桥接层（FFM / java.lang.foreign）
+    "ffm_bridge",
+    # 注：原 8 个 *_jni crate 已退役并移入 legacy_jni/，
+    # 不再参与构建（从 members 移除即不会编译，也不会被打包）。
 ]

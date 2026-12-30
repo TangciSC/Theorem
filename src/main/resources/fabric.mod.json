@@ -4,7 +4,7 @@
   "version": "${version}",
   "name": "MoreScript",
   "description": "Added more features",
-  "authors": ["寮€鍙戣€咃細 TangciSC", "缇庢湳璐＄尞: OMEGAU371"],
+  "authors": ["开发者: TangciSC", "美术贡献: OMEGAU371"],
   "contact": {
     "sources": "https://github.com/TangciSC/MoreScript"
   },
@@ -20,7 +20,6 @@
     ]
   },
   "mixins": [
-    "morescript.mixins.json",
     {
       "config": "morescript.client.mixins.json",
       "environment": "client"
@@ -29,9 +28,7 @@
   "depends": {
     "fabricloader": ">=${loader_version}",
     "fabric-api": "*",
-    "minecraft": "~1.21.4"
-  },
-  "suggests": {
+    "minecraft": ">=${minecraft_version}",
     "axiom": "*"
   }
 }
