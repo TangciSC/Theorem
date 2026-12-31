@@ -31,6 +31,7 @@ mod math;
 use collision::{aabb_overlap, collide_obb, Contact, Manifold, Obb};
 use hull::{collide_hull_hull, collide_hull_obb, collide_hull_sphere, Hull, WorldHull};
 use math::{Mat3, Quat, Vec3};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// 每个刚体的 f32 元素个数。
@@ -81,7 +82,7 @@ const PART_KIND_HULL: f64 = 2.0;
 const SHAPE_TOLERANCE: f64 = 1.0e-7;
 
 const WORLD: usize = usize::MAX;
-const VELOCITY_ITERATIONS: usize = 16;
+const VELOCITY_ITERATIONS: usize = 24;
 const PENETRATION_SLOP: f64 = 0.002;
 const POSITION_CORRECTION: f64 = 0.8;
 const RESTITUTION_THRESHOLD: f64 = 1.0;
@@ -848,19 +849,25 @@ fn step_bodies<O: StepObserver>(
     if bodies.is_empty() || params.dt <= 0.0 {
         return 0.0;
     }
+    // 世界方块逐个给出时会在接缝处产生独立的 OBB；轴对齐静态盒刚体（固定平台）也有
+    // 同样的逐盒 SAT 问题。把二者按材质分组后做“分层并集合并”：先按 Y 边界分层，
+    // 每层投影到 XZ 合并矩形，再沿 Y 合并同底面层，消除共面顶面（含不同厚度方块）与
+    // 相邻静态盒的接缝。吸收进世界几何的静态盒刚体不再参与 body-body 碰撞。
+    let (solids, absorbed) = build_step_solids(bodies, world_boxes, params);
+    let solid_aabbs: Vec<Aabb> = solids.iter().map(|solid| solid.aabb).collect();
     let widths: Vec<f64> = bodies.iter().map(ccd_width_lower_bound).collect();
     let radii: Vec<f64> = bodies.iter().map(ccd_sweep_radius).collect();
     let mut remaining = params.dt;
     let mut substeps = 0usize;
     let mut advanced = 0.0_f64;
     while remaining > 1.0e-12 && substeps < MAX_CCD_SUBSTEPS {
-        let safe_dt = ccd_safe_dt(bodies, &widths, &radii, world_boxes, params, remaining);
+        let safe_dt = ccd_safe_dt(bodies, &widths, &radii, &solid_aabbs, params, remaining);
         let dt = remaining.min(safe_dt);
         if dt <= 1.0e-12 {
             break;
         }
         let sub_params = StepParams { dt, ..*params };
-        step_bodies_once(bodies, world_boxes, &sub_params);
+        step_bodies_once(bodies, &solids, &absorbed, &sub_params);
         // 注意：物理推进仍用 `remaining -= dt`；`advanced` 只用于轨迹时间分数，
         // 不参与任何步长/位置计算，因此不影响与旧路径的逐位一致性。
         remaining -= dt;
@@ -873,8 +880,338 @@ fn step_bodies<O: StepObserver>(
     advanced
 }
 
+/// 邻接容差：世界盒相邻面差 ≤ 1e-7 m 视为相接（f32 世界坐标/形状偏移的舍入余量）。
+const MERGE_EPS: f64 = 1.0e-7;
+
+/// 参与世界碰撞的来源盒：世界方块盒（使用全局世界材质）或被吸收的轴对齐静态盒刚体
+/// （保留其自身恢复系数/摩擦）。几何合并**不按材质分组**：材质只在接触点处按来源盒
+/// 解析，因此相邻但材质不同的平台也能合并消除接缝伪影，同时各自保留正确的摩擦/回弹。
+#[derive(Clone, Copy, Debug)]
+struct MaterialBox {
+    aabb: Aabb,
+    restitution: f64,
+    friction: f64,
+}
+
+/// 合并后的世界碰撞盒，附带与之重叠的原始来源盒（供接触点材质解析）。
+#[derive(Clone, Debug)]
+struct SolidBox {
+    aabb: Aabb,
+    sources: Vec<MaterialBox>,
+}
+
+fn point_aabb_distance_sq(aabb: &Aabb, point: Vec3) -> f64 {
+    let dx = (aabb.min.x - point.x).max(point.x - aabb.max.x).max(0.0);
+    let dy = (aabb.min.y - point.y).max(point.y - aabb.max.y).max(0.0);
+    let dz = (aabb.min.z - point.z).max(point.z - aabb.max.z).max(0.0);
+    dx * dx + dy * dy + dz * dz
+}
+
+impl SolidBox {
+    /// 接触点处的世界材质 `(restitution, friction)`：优先取包含该点的来源盒（容差
+    /// 1 µm），多个来源重叠或接触点落在来源接缝上时按确定性排序取第一个；不在任何
+    /// 来源内时取点到盒距离最近的来源。
+    fn material_at(&self, point: Vec3) -> (f64, f64) {
+        const EPS: f64 = 1.0e-6;
+        let mut nearest: Option<(f64, f64, f64)> = None;
+        for source in &self.sources {
+            let b = &source.aabb;
+            if point.x >= b.min.x - EPS
+                && point.x <= b.max.x + EPS
+                && point.y >= b.min.y - EPS
+                && point.y <= b.max.y + EPS
+                && point.z >= b.min.z - EPS
+                && point.z <= b.max.z + EPS
+            {
+                return (source.restitution, source.friction);
+            }
+            let distance_sq = point_aabb_distance_sq(b, point);
+            let replace = match nearest {
+                None => true,
+                Some((best, _, _)) => distance_sq < best,
+            };
+            if replace {
+                nearest = Some((distance_sq, source.restitution, source.friction));
+            }
+        }
+        nearest
+            .map(|(_, restitution, friction)| (restitution, friction))
+            .unwrap_or((0.0, 0.0))
+    }
+}
+
+/// 构造本步的世界碰撞几何：世界方块盒 + 可表示为轴对齐盒的静态刚体部件，统一做分层
+/// 并集合并（不按材质分组），并为每个合并盒记录与之重叠的来源盒用于接触点材质解析；
+/// 返回 (solids, absorbed)，absorbed[i] 为 true 的静态刚体已并入 solids，不再参与
+/// body-body 碰撞。
+fn build_step_solids(
+    bodies: &[Body],
+    world_boxes: &[Aabb],
+    params: &StepParams,
+) -> (Vec<SolidBox>, Vec<bool>) {
+    let mut absorbed = vec![false; bodies.len()];
+    let mut sources: Vec<MaterialBox> = world_boxes
+        .iter()
+        .map(|aabb| MaterialBox {
+            aabb: *aabb,
+            restitution: params.world_restitution,
+            friction: params.world_friction,
+        })
+        .collect();
+    for (index, body) in bodies.iter().enumerate() {
+        if !body.is_static {
+            continue;
+        }
+        let Some(parts) = axis_aligned_static_box_parts(body) else {
+            continue;
+        };
+        absorbed[index] = true;
+        for aabb in parts {
+            sources.push(MaterialBox {
+                aabb,
+                restitution: body.restitution,
+                friction: body.friction,
+            });
+        }
+    }
+    if sources.is_empty() {
+        return (Vec::new(), absorbed);
+    }
+    // 来源排序决定重叠/接缝处的材质优先级，并保证跨进程确定性。
+    sources.sort_by(|a, b| {
+        a.aabb.min.x.total_cmp(&b.aabb.min.x)
+            .then_with(|| a.aabb.min.y.total_cmp(&b.aabb.min.y))
+            .then_with(|| a.aabb.min.z.total_cmp(&b.aabb.min.z))
+            .then_with(|| a.aabb.max.x.total_cmp(&b.aabb.max.x))
+            .then_with(|| a.aabb.max.y.total_cmp(&b.aabb.max.y))
+            .then_with(|| a.aabb.max.z.total_cmp(&b.aabb.max.z))
+            .then_with(|| a.restitution.total_cmp(&b.restitution))
+            .then_with(|| a.friction.total_cmp(&b.friction))
+    });
+    let aabbs: Vec<Aabb> = sources.iter().map(|source| source.aabb).collect();
+    let mut solids: Vec<SolidBox> = Vec::new();
+    for aabb in merge_world_boxes(&aabbs) {
+        let mut contributors: Vec<MaterialBox> = sources
+            .iter()
+            .filter(|source| aabb_overlap(source.aabb.min, source.aabb.max, aabb.min, aabb.max))
+            .copied()
+            .collect();
+        if contributors.is_empty() {
+            // 理论上不会发生（合并盒并集覆盖全部来源）；保守地取中心最近的来源材质。
+            let center = (aabb.min + aabb.max) * 0.5;
+            if let Some(nearest) = sources.iter().min_by(|a, b| {
+                point_aabb_distance_sq(&a.aabb, center)
+                    .total_cmp(&point_aabb_distance_sq(&b.aabb, center))
+            }) {
+                contributors.push(*nearest);
+            }
+        }
+        solids.push(SolidBox { aabb, sources: contributors });
+    }
+    solids.sort_by(|a, b| {
+        a.aabb.min.x.total_cmp(&b.aabb.min.x)
+            .then_with(|| a.aabb.min.y.total_cmp(&b.aabb.min.y))
+            .then_with(|| a.aabb.min.z.total_cmp(&b.aabb.min.z))
+            .then_with(|| a.aabb.max.x.total_cmp(&b.aabb.max.x))
+            .then_with(|| a.aabb.max.y.total_cmp(&b.aabb.max.y))
+            .then_with(|| a.aabb.max.z.total_cmp(&b.aabb.max.z))
+    });
+    (solids, absorbed)
+}
+
+/// 若静态刚体的全部碰撞部件都是轴对齐 OBB（世界轴方向），返回其世界 AABB 列表，可
+/// 并入世界几何；含球/凸包/斜置 OBB 的静态体返回 None，继续走 body-body 精确碰撞。
+fn axis_aligned_static_box_parts(body: &Body) -> Option<Vec<Aabb>> {
+    if !body.is_static {
+        return None;
+    }
+    let parts = body.world_parts();
+    if parts.is_empty() {
+        return None;
+    }
+    let mut boxes = Vec::with_capacity(parts.len());
+    for part in &parts {
+        match &part.shape {
+            WorldShape::Obb(obb) => {
+                if !obb_is_axis_aligned(obb) {
+                    return None;
+                }
+                boxes.push(Aabb { min: part.min, max: part.max });
+            }
+            _ => return None,
+        }
+    }
+    Some(boxes)
+}
+
+fn obb_is_axis_aligned(obb: &Obb) -> bool {
+    const EPS: f64 = 1.0e-9;
+    for axis in obb.axes {
+        let ax = axis.x.abs();
+        let ay = axis.y.abs();
+        let az = axis.z.abs();
+        let aligned = (ax > 1.0 - EPS && ay < EPS && az < EPS)
+            || (ay > 1.0 - EPS && ax < EPS && az < EPS)
+            || (az > 1.0 - EPS && ax < EPS && ay < EPS);
+        if !aligned {
+            return false;
+        }
+    }
+    true
+}
+
+/// 合并世界盒/静态盒，消除接缝处的逐块 SAT 伪影。实现为沿 Y 轴的**分层并集合并**：
+/// 1. 收集所有 Y 边界，把区间划成若干水平层；
+/// 2. 对每一层，取完整覆盖该层的盒，投影成 XZ 矩形，先沿 X、再沿 Z 合并相同另一轴
+///    范围的相邻/重叠矩形（共面顶面但厚度不同的整块+上半砖因此会在公共顶层合并）；
+/// 3. 生成各层盒后沿 Y 合并底面相同的相邻层；最后全坐标排序保证确定性。
+/// 合并只做区间并集扩展：仅当另外两轴区间按位一致且本轴相邻（≤1e-7 m）或重叠时合并；
+/// 不填补超过容差的间隙，也不改变几何并集（容差内的微缝会被桥接）。
+fn merge_world_boxes(world_boxes: &[Aabb]) -> Vec<Aabb> {
+    if world_boxes.len() <= 1 {
+        return world_boxes.to_vec();
+    }
+    let boxes: Vec<[f64; 6]> = world_boxes
+        .iter()
+        .map(|b| [b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z])
+        .collect();
+    let mut ys: Vec<f64> = Vec::with_capacity(boxes.len() * 2);
+    for b in &boxes {
+        ys.push(b[1]);
+        ys.push(b[4]);
+    }
+    ys.sort_by(|a, b| a.total_cmp(b));
+    ys.dedup_by(|a, b| a.total_cmp(b) == std::cmp::Ordering::Equal);
+    let mut layer_boxes: Vec<[f64; 6]> = Vec::new();
+    for layer in ys.windows(2) {
+        let (y0, y1) = (layer[0], layer[1]);
+        if y1 - y0 <= 1.0e-12 {
+            continue;
+        }
+        let mut rects: Vec<[f64; 4]> = Vec::new();
+        for b in &boxes {
+            if b[1] <= y0 && b[4] >= y1 {
+                rects.push([b[0], b[2], b[3], b[5]]);
+            }
+        }
+        if rects.is_empty() {
+            continue;
+        }
+        let rects = merge_rects_along_axis(rects, 0);
+        let rects = merge_rects_along_axis(rects, 2);
+        for r in rects {
+            layer_boxes.push([r[0], y0, r[1], r[2], y1, r[3]]);
+        }
+    }
+    merge_boxes_along_axis(layer_boxes, 1)
+        .into_iter()
+        .map(|b| Aabb {
+            min: Vec3::new(b[0], b[1], b[2]),
+            max: Vec3::new(b[3], b[4], b[5]),
+        })
+        .collect()
+}
+
+/// 合并 XZ 矩形（[min_x, min_z, max_x, max_z]）沿 axis=0(X) 或 2(Z) 的相邻/重叠区间：
+/// 只有另一轴区间按位一致才合并，保证并集不被扩大（容差内除外）。
+fn merge_rects_along_axis(mut rects: Vec<[f64; 4]>, axis: usize) -> Vec<[f64; 4]> {
+    let (a, a_max, o, o_max) = if axis == 0 {
+        (0usize, 2usize, 1usize, 3usize)
+    } else {
+        (1usize, 3usize, 0usize, 2usize)
+    };
+    let mut groups: BTreeMap<(u64, u64), Vec<[f64; 4]>> = BTreeMap::new();
+    for r in rects.drain(..) {
+        groups
+            .entry((r[o].to_bits(), r[o_max].to_bits()))
+            .or_default()
+            .push(r);
+    }
+    let mut merged = Vec::new();
+    for (_, mut group) in groups {
+        group.sort_by(|p, q| {
+            p[a].total_cmp(&q[a])
+                .then_with(|| p[a_max].total_cmp(&q[a_max]))
+                .then_with(|| p[o].total_cmp(&q[o]))
+                .then_with(|| p[o_max].total_cmp(&q[o_max]))
+        });
+        let mut current = group[0];
+        for next in group.into_iter().skip(1) {
+            if next[a] <= current[a_max] + MERGE_EPS {
+                if next[a_max] > current[a_max] {
+                    current[a_max] = next[a_max];
+                }
+            } else {
+                merged.push(current);
+                current = next;
+            }
+        }
+        merged.push(current);
+    }
+    merged.sort_by(|a, b| {
+        a[0].total_cmp(&b[0])
+            .then_with(|| a[1].total_cmp(&b[1]))
+            .then_with(|| a[2].total_cmp(&b[2]))
+            .then_with(|| a[3].total_cmp(&b[3]))
+    });
+    merged
+}
+
+fn merge_boxes_along_axis(mut boxes: Vec<[f64; 6]>, axis: usize) -> Vec<[f64; 6]> {
+    let (u, v) = match axis {
+        0 => (1, 2),
+        1 => (0, 2),
+        _ => (0, 1),
+    };
+    let mut groups: BTreeMap<(u64, u64, u64, u64), Vec<[f64; 6]>> = BTreeMap::new();
+    for b in boxes.drain(..) {
+        let key = (
+            b[u].to_bits(),
+            b[u + 3].to_bits(),
+            b[v].to_bits(),
+            b[v + 3].to_bits(),
+        );
+        groups.entry(key).or_default().push(b);
+    }
+    let mut merged = Vec::new();
+    for (_, mut group) in groups {
+        group.sort_by(|a, b| {
+            a[axis]
+                .total_cmp(&b[axis])
+                .then_with(|| a[axis + 3].total_cmp(&b[axis + 3]))
+        });
+        let mut current = group[0];
+        for next in group.into_iter().skip(1) {
+            if next[axis] <= current[axis + 3] + MERGE_EPS {
+                if next[axis + 3] > current[axis + 3] {
+                    current[axis + 3] = next[axis + 3];
+                }
+            } else {
+                merged.push(current);
+                current = next;
+            }
+        }
+        merged.push(current);
+    }
+    // 稳定排序，使碰撞求解顺序与输出/轨迹保持确定性。
+    merged.sort_by(|a, b| {
+        a[0].total_cmp(&b[0])
+            .then_with(|| a[1].total_cmp(&b[1]))
+            .then_with(|| a[2].total_cmp(&b[2]))
+            .then_with(|| a[3].total_cmp(&b[3]))
+            .then_with(|| a[4].total_cmp(&b[4]))
+            .then_with(|| a[5].total_cmp(&b[5]))
+    });
+    merged
+}
+
 /// 单个连续子步内的离散碰撞与求解（不含 FFI 编解码）。
-fn step_bodies_once(bodies: &mut [Body], world_boxes: &[Aabb], params: &StepParams) {
+fn step_bodies_once(
+    bodies: &mut [Body],
+    solids: &[SolidBox],
+    absorbed: &[bool],
+    params: &StepParams,
+) {
     let n = bodies.len();
     let world_parts: Vec<Vec<WorldPart>> = bodies.iter().map(Body::world_parts).collect();
     let body_aabbs: Vec<(Vec3, Vec3)> = bodies.iter().map(|body| body.bounding_obb().aabb()).collect();
@@ -883,6 +1220,9 @@ fn step_bodies_once(bodies: &mut [Body], world_boxes: &[Aabb], params: &StepPara
     // ---- 物体-物体：先做，碰撞可使休眠刚体苏醒 ----
     for i in 0..n {
         for j in (i + 1)..n {
+            if absorbed[i] || absorbed[j] {
+                continue; // 已并入世界几何的轴对齐静态盒，由下面的世界碰撞分支处理
+            }
             let i_active = !bodies[i].is_static && !bodies[i].asleep;
             let j_active = !bodies[j].is_static && !bodies[j].asleep;
             if !i_active && !j_active {
@@ -936,9 +1276,9 @@ fn step_bodies_once(bodies: &mut [Body], world_boxes: &[Aabb], params: &StepPara
     }
 
     // ---- 世界碰撞：世界盒为 A，刚体为 B，法线由世界指向刚体 ----
-    let world_obbs: Vec<Obb> = world_boxes
+    let world_obbs: Vec<Obb> = solids
         .iter()
-        .map(|aabb| Obb::from_aabb(aabb.min, aabb.max))
+        .map(|solid| Obb::from_aabb(solid.aabb.min, solid.aabb.max))
         .collect();
     for i in 0..n {
         if bodies[i].is_static || bodies[i].asleep {
@@ -946,12 +1286,11 @@ fn step_bodies_once(bodies: &mut [Body], world_boxes: &[Aabb], params: &StepPara
         }
         let (body_min, body_max) = body_aabbs[i];
         for (world_index, world_obb) in world_obbs.iter().enumerate() {
-            let world = &world_boxes[world_index];
+            let solid = &solids[world_index];
+            let world = &solid.aabb;
             if !aabb_overlap(body_min, body_max, world.min, world.max) {
                 continue;
             }
-            let restitution = bodies[i].restitution.max(params.world_restitution).clamp(0.0, 1.0);
-            let friction = (bodies[i].friction * params.world_friction).max(0.0).sqrt();
             let world_shape = WorldShape::Obb(*world_obb);
             for part in &world_parts[i] {
                 if !aabb_overlap(part.min, part.max, world.min, world.max) {
@@ -960,14 +1299,34 @@ fn step_bodies_once(bodies: &mut [Body], world_boxes: &[Aabb], params: &StepPara
                 let Some(manifold) = collide_world_shapes(&world_shape, &part.shape) else {
                     continue;
                 };
-                constraints.push(PairConstraint {
-                    a: WORLD,
-                    b: i,
-                    normal: manifold.normal,
-                    restitution,
-                    friction,
-                    contacts: make_contact_constraints(manifold.contacts),
-                });
+                // 合并盒可能跨多个材质不同的来源盒（例如世界地面与固定的静态平台共面
+                // 相邻）：按每个接触点所在的来源盒解析世界材质，再把接触点按材质分组为
+                // 独立约束，兼顾“接缝法线一致”与“各材质摩擦/回弹正确”。
+                let mut by_material: BTreeMap<(u64, u64), Vec<Contact>> = BTreeMap::new();
+                for contact in &manifold.contacts {
+                    let (solid_restitution, solid_friction) = solid.material_at(contact.point);
+                    by_material
+                        .entry((solid_restitution.to_bits(), solid_friction.to_bits()))
+                        .or_default()
+                        .push(*contact);
+                }
+                for ((restitution_bits, friction_bits), contacts) in by_material {
+                    let restitution = bodies[i]
+                        .restitution
+                        .max(f64::from_bits(restitution_bits))
+                        .clamp(0.0, 1.0);
+                    let friction = (bodies[i].friction * f64::from_bits(friction_bits))
+                        .max(0.0)
+                        .sqrt();
+                    constraints.push(PairConstraint {
+                        a: WORLD,
+                        b: i,
+                        normal: manifold.normal,
+                        restitution,
+                        friction,
+                        contacts: make_contact_constraints(contacts),
+                    });
+                }
             }
         }
     }
@@ -4132,4 +4491,522 @@ mod tests {
             state[0]
         );
     }
+
+    #[test]
+    fn vertical_symmetric_apex_drop_stays_upright_without_artificial_tilt() {
+        let ground = world_box([-10.0, -1.0, -10.0], [10.0, 0.0, 10.0]);
+        let h = 2.0_f64;
+        let shapes: Vec<(&str, Vec<Vec3>, Vec<Vec<usize>>)> = vec![
+            ("pyramid", square_pyramid_mesh(0.5, h).0, square_pyramid_mesh(0.5, h).1),
+            ("cone16", polygonal_cone_mesh(16, 0.5, h).0, polygonal_cone_mesh(16, 0.5, h).1),
+        ];
+        let flip = Quat::from_axis_angle(Vec3::UNIT_X, std::f64::consts::PI);
+        let artificial_tilt = Quat::from_axis_angle(
+            Vec3::new(1.0, 0.0, 0.6).normalized(),
+            1.0_f64.to_radians(),
+        );
+        for friction in [0.0_f64, 0.5] {
+            let params = make_params_full([0.0, -9.81, 0.0], DT, 0.0, 0.0, friction as f32, 0.3);
+            for (label, vertices, faces) in &shapes {
+                let parts = hull_record(&to_f32_vertices(vertices), faces);
+                let half_xz = vertices
+                    .iter()
+                    .map(|vertex| vertex.x.abs().max(vertex.z.abs()))
+                    .fold(0.0_f64, f64::max);
+                let gap = 1.0;
+                let position_y = gap + 0.75 * h;
+                for (kind, initial) in [
+                    ("exact", flip),
+                    ("artificial_tilt", artificial_tilt.mul(flip)),
+                ] {
+                    let mut body = make_hull_body(
+                        [0.0, position_y as f32, 0.0],
+                        [half_xz as f32, (0.75 * h) as f32, half_xz as f32],
+                        1.0,
+                        quat_record(initial),
+                        &parts,
+                        0.0,
+                        1.0,
+                    );
+                    body[17] = 0.0;
+                    body[18] = friction as f32;
+                    let mut state = body;
+                    for _ in 0..360 {
+                        state =
+                            step_arrays_with_parts(&state, &ground, &parts, &params).unwrap();
+                    }
+                    let (tilt, angular_speed, pos, _) = simulation_metrics(&state, flip, 0);
+                    let drift = (pos.x * pos.x + pos.z * pos.z).sqrt();
+                    if kind == "exact" {
+                        // 对称垂直下落：接触点正对质心，不能出现任何横向漂移或偏转。
+                        assert!(
+                            drift < 1.0e-5,
+                            "{label}/friction={friction}: exact vertical apex drop drifted {drift} m"
+                        );
+                        assert!(
+                            tilt < 1.0e-3,
+                            "{label}/friction={friction}: exact vertical apex drop tilted {tilt}°"
+                        );
+                        assert!(
+                            angular_speed < 1.0e-3,
+                            "{label}/friction={friction}: exact vertical apex drop spun {angular_speed} rad/s"
+                        );
+                        assert!(
+                            state[20] > 0.5,
+                            "{label}/friction={friction}: a perfectly symmetric apex drop may balance; expected sleep"
+                        );
+                        assert!(
+                            (pos.y - 1.5).abs() < 0.01,
+                            "{label}/friction={friction}: apex-balanced center y={} should stay at 1.5",
+                            pos.y
+                        );
+                    } else {
+                        // 反证：若在生成时偷偷注入 1° 摆放倾角，理想的对称落体会翻滚。
+                        assert!(
+                            tilt > 45.0,
+                            "{label}/friction={friction}: a 1° artificial tilt must topple (tilt={tilt}°)"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+
+    #[test]
+    fn near_critical_rocking_settles_within_tuned_bounds() {
+        let ground = world_box([-10.0, -1.0, -10.0], [10.0, 0.0, 10.0]);
+        let params = make_params_full([0.0, -9.81, 0.0], DT, 0.05, 0.1, 0.8, 0.05);
+        let height = 6.0_f64;
+        let bottom_radius = 2.2_f64;
+        let sides = 16usize;
+        // (顶半径, 初始倾角, 允许入睡的最大步数, 是否应倒下)
+        let cases = [
+            (0.2_f64, 1.0_f64, 1200usize, false),
+            (0.5, 1.0, 1380, false),
+            (0.5, 5.0, 3240, false),
+            (0.2, 4.0, 1200, true),
+        ];
+        for (top_radius, tilt_degrees, max_steps, should_fall) in cases {
+            let (vertices, faces, com_height) =
+                frustum_mesh(sides, top_radius, bottom_radius, height);
+            let upright_height = height - com_height;
+            let threshold = (top_radius / upright_height).atan().to_degrees();
+            let parts = hull_record(&to_f32_vertices(&vertices), &faces);
+            let flip = Quat::from_axis_angle(Vec3::UNIT_X, std::f64::consts::PI);
+            let initial = Quat::from_axis_angle(Vec3::UNIT_X, tilt_degrees.to_radians()).mul(flip);
+            let rotated: Vec<Vec3> = vertices.iter().map(|&vertex| initial.rotate(vertex)).collect();
+            let min_y = rotated.iter().map(|vertex| vertex.y).fold(f64::INFINITY, f64::min);
+            let max_abs_y = rotated.iter().map(|vertex| vertex.y.abs()).fold(0.0_f64, f64::max);
+            let mut body = make_hull_body(
+                [0.0, (-min_y) as f32, 0.0],
+                [bottom_radius as f32, max_abs_y as f32, bottom_radius as f32],
+                1.0,
+                quat_record(initial),
+                &parts,
+                0.0,
+                1.0,
+            );
+            body[17] = 0.05;
+            body[18] = 0.5;
+            let mut state = body;
+            let mut slept_at = None;
+            for step in 0..max_steps {
+                state = step_arrays_with_parts(&state, &ground, &parts, &params).unwrap();
+                if state[20] > 0.5 && slept_at.is_none() {
+                    slept_at = Some(step);
+                    break;
+                }
+            }
+            let (tilt, angular_speed, _, _) = simulation_metrics(&state, flip, 0);
+            println!(
+                "ROCK r={top_radius} tilt={tilt_degrees}° threshold={threshold:.2}° slept_at={slept_at:?} final_tilt={tilt:.2}° |w|={angular_speed:.4}"
+            );
+            assert!(
+                slept_at.is_some(),
+                "frustum r={top_radius} tilt={tilt_degrees}°: expected sleep within {max_steps} steps"
+            );
+            assert!(
+                angular_speed < 0.01,
+                "frustum r={top_radius} tilt={tilt_degrees}°: settled body should be at rest, |w|={angular_speed}"
+            );
+            if should_fall {
+                assert!(
+                    tilt > 45.0,
+                    "frustum r={top_radius} tilt={tilt_degrees}° (> {threshold:.2}°) should topple, tilt={tilt}°"
+                );
+            } else {
+                assert!(
+                    tilt < 5.0,
+                    "frustum r={top_radius} tilt={tilt_degrees}° (< {threshold:.2}°) should rock back upright, tilt={tilt}°"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn world_box_seams_behave_like_continuous_ground() {
+        // 真实方块地面由 1×1×1 的 OBB 拼成；尖顶若正好落在四块方块的接缝/棱上，
+        // 未合并时逐块 SAT 会给出带水平分量的斜法线，对称落体被无故推偏。合并相邻
+        // 世界盒后，接缝应与整块大地面的结果一致（零漂移、零偏转、平衡入睡）。
+        let h = 4.0_f64;
+        let (vertices, faces) = polygonal_cone_mesh(24, 1.5, h);
+        let parts = hull_record(&to_f32_vertices(&vertices), &faces);
+        let flip = Quat::from_axis_angle(Vec3::UNIT_X, std::f64::consts::PI);
+        let params = make_params_full([0.0, -9.81, 0.0], DT, 0.0, 0.0, 0.8, 0.0);
+        let single = world_box([-10.0, -1.0, -10.0], [10.0, 0.0, 10.0]);
+        let seam = [
+            world_box([-1.0, -1.0, -1.0], [0.0, 0.0, 0.0]),
+            world_box([0.0, -1.0, -1.0], [1.0, 0.0, 0.0]),
+            world_box([-1.0, -1.0, 0.0], [0.0, 0.0, 1.0]),
+            world_box([0.0, -1.0, 0.0], [1.0, 0.0, 1.0]),
+        ]
+        .concat();
+        let center = world_box([-0.5, -1.0, -0.5], [0.5, 0.0, 0.5]);
+        let edge = [
+            world_box([-1.0, -1.0, -0.5], [1.0, 0.0, 0.0]),
+            world_box([-1.0, -1.0, 0.0], [1.0, 0.0, 0.5]),
+        ]
+        .concat();
+        // 整块方块（y[-1,0]）+ 相邻上半砖（y[-0.5,0]）：顶面同为 y=0，但 Y 范围不同。
+        // 分层并集合并后公共顶层 [-1,1]×[-0.5,0] 顶面应连续，与单块平面一致。
+        let full_plus_top_slab = [
+            world_box([-1.0, -1.0, -1.0], [0.0, 0.0, 1.0]),
+            world_box([0.0, -0.5, -1.0], [1.0, 0.0, 1.0]),
+        ]
+        .concat();
+        for (label, world) in [
+            ("single", single),
+            ("seam4", seam),
+            ("center", center),
+            ("edge2", edge),
+            ("full_plus_top_slab", full_plus_top_slab),
+        ] {
+            let mut body = make_hull_body(
+                [0.0, 3.0 + 3.0, 0.0],
+                [1.5, 3.0, 1.5],
+                1.0,
+                quat_record(flip),
+                &parts,
+                0.0,
+                1.0,
+            );
+            body[17] = 0.0;
+            body[18] = 0.5;
+            let mut state = body;
+            for _ in 0..600 {
+                state = step_arrays_with_parts(&state, &world, &parts, &params).unwrap();
+            }
+            let (tilt, angular_speed, pos, _) = simulation_metrics(&state, flip, 0);
+            let drift = (pos.x * pos.x + pos.z * pos.z).sqrt();
+            assert!(
+                drift < 1.0e-5,
+                "{label}: block seam must not cause horizontal drift, drift={drift} m"
+            );
+            assert!(
+                tilt < 1.0e-3,
+                "{label}: block seam must not cause tilt, tilt={tilt}°"
+            );
+            assert!(
+                angular_speed < 1.0e-3,
+                "{label}: block seam must not spin the body, |w|={angular_speed}"
+            );
+            assert!(
+                state[20] > 0.5,
+                "{label}: symmetric apex landing should balance and sleep"
+            );
+            assert!(
+                (pos.y - 2.998).abs() < 0.01,
+                "{label}: apex-balanced center y={} should stay near 2.998",
+                pos.y
+            );
+        }
+    }
+
+    #[test]
+    fn static_box_platform_seams_behave_like_one_platform() {
+        // 工具的“固定为静态刚体”常被当作平台：两个相邻轴对齐静态 OBB 若仍走逐盒
+        // body-body SAT，尖顶落在接缝同样会被斜法线推偏。轴对齐静态盒并入世界几何
+        // （保留自身材质）并按共面并集合并后，接缝应等同单个静态大平台。
+        let h = 4.0_f64;
+        let (vertices, faces) = polygonal_cone_mesh(24, 1.5, h);
+        let parts = hull_record(&to_f32_vertices(&vertices), &faces);
+        let flip = Quat::from_axis_angle(Vec3::UNIT_X, std::f64::consts::PI);
+        let params = make_params_full([0.0, -9.81, 0.0], DT, 0.0, 0.0, 0.8, 0.0);
+        let static_platform = |center: [f32; 3], half: [f32; 3]| {
+            let mut fixed = make_body(center, half, 1.0);
+            fixed[24] = 1.0;
+            fixed[17] = 0.0;
+            fixed[18] = 0.5;
+            fixed
+        };
+        let single = vec![static_platform([0.0, -0.5, 0.0], [1.0, 0.5, 1.0])];
+        let seam = vec![
+            static_platform([-0.5, -0.5, 0.0], [0.5, 0.5, 1.0]),
+            static_platform([0.5, -0.5, 0.0], [0.5, 0.5, 1.0]),
+        ];
+        for (label, fixed) in [("single", single), ("two_seam", seam)] {
+            let mut cone = make_hull_body(
+                [0.0, 6.0, 0.0],
+                [1.5, 3.0, 1.5],
+                1.0,
+                quat_record(flip),
+                &parts,
+                0.0,
+                1.0,
+            );
+            cone[17] = 0.0;
+            cone[18] = 0.5;
+            let mut state = cone;
+            for fixed_body in &fixed {
+                state.extend_from_slice(fixed_body);
+            }
+            for _ in 0..600 {
+                state = step_arrays_with_parts(&state, &[], &parts, &params).unwrap();
+            }
+            let (tilt, angular_speed, pos, _) = simulation_metrics(&state, flip, 0);
+            let drift = (pos.x * pos.x + pos.z * pos.z).sqrt();
+            assert!(
+                drift < 1.0e-5,
+                "{label}: static platform seam must not cause drift, drift={drift} m"
+            );
+            assert!(
+                tilt < 1.0e-3,
+                "{label}: static platform seam must not cause tilt, tilt={tilt}°"
+            );
+            assert!(
+                angular_speed < 1.0e-3,
+                "{label}: static platform seam must not spin the body, |w|={angular_speed}"
+            );
+            assert!(
+                state[20] > 0.5,
+                "{label}: symmetric apex landing on static platform should balance and sleep"
+            );
+            assert!(
+                (pos.y - 2.998).abs() < 0.01,
+                "{label}: apex-balanced center y={} should stay near 2.998",
+                pos.y
+            );
+        }
+    }
+
+    #[test]
+    fn material_mismatch_seams_behave_like_continuous_ground() {
+        // 复审残余：世界默认材质 (rest 0, fric 0.8) 与静态体默认材质 (rest 0.2, fric 0.5)
+        // 不同，或相邻静态平台材质不同时，“按材质分组再合并”会保留接缝并重新出现斜法线。
+        // 现在几何统一合并、接触点按来源盒解析材质，这些接缝应与单块平台一致。
+        let h = 4.0_f64;
+        let (vertices, faces) = polygonal_cone_mesh(24, 1.5, h);
+        let parts = hull_record(&to_f32_vertices(&vertices), &faces);
+        let flip = Quat::from_axis_angle(Vec3::UNIT_X, std::f64::consts::PI);
+        let params = make_params_full([0.0, -9.81, 0.0], DT, 0.0, 0.0, 0.8, 0.0);
+        let static_platform = |center: [f32; 3], half: [f32; 3], restitution: f32, friction: f32| {
+            let mut fixed = make_body(center, half, 1.0);
+            fixed[24] = 1.0;
+            fixed[17] = restitution;
+            fixed[18] = friction;
+            fixed
+        };
+        let cases: Vec<(&str, Vec<f32>, Vec<Vec<f32>>)> = vec![
+            (
+                "world_plus_static_default",
+                world_box([-1.0, -1.0, -1.0], [0.0, 0.0, 1.0]),
+                vec![static_platform([0.5, -0.5, 0.0], [0.5, 0.5, 1.0], 0.2, 0.5)],
+            ),
+            (
+                "static_diff_friction",
+                Vec::new(),
+                vec![
+                    static_platform([-0.5, -0.5, 0.0], [0.5, 0.5, 1.0], 0.2, 0.5),
+                    static_platform([0.5, -0.5, 0.0], [0.5, 0.5, 1.0], 0.2, 0.6),
+                ],
+            ),
+            (
+                "static_diff_restitution",
+                Vec::new(),
+                vec![
+                    static_platform([-0.5, -0.5, 0.0], [0.5, 0.5, 1.0], 0.2, 0.5),
+                    static_platform([0.5, -0.5, 0.0], [0.5, 0.5, 1.0], 0.3, 0.5),
+                ],
+            ),
+        ];
+        for (label, world_boxes, fixed_bodies) in cases {
+            let mut cone = make_hull_body(
+                [0.0, 6.0, 0.0],
+                [1.5, 3.0, 1.5],
+                1.0,
+                quat_record(flip),
+                &parts,
+                0.0,
+                1.0,
+            );
+            cone[17] = 0.0;
+            cone[18] = 0.5;
+            let mut state = cone;
+            for fixed_body in &fixed_bodies {
+                state.extend_from_slice(fixed_body);
+            }
+            for _ in 0..600 {
+                state = step_arrays_with_parts(&state, &world_boxes, &parts, &params).unwrap();
+            }
+            let (tilt, angular_speed, pos, _) = simulation_metrics(&state, flip, 0);
+            let drift = (pos.x * pos.x + pos.z * pos.z).sqrt();
+            assert!(
+                drift < 1.0e-5,
+                "{label}: mixed-material seam must not cause drift, drift={drift} m"
+            );
+            assert!(
+                tilt < 1.0e-3,
+                "{label}: mixed-material seam must not cause tilt, tilt={tilt}°"
+            );
+            assert!(
+                angular_speed < 1.0e-3,
+                "{label}: mixed-material seam must not spin the body, |w|={angular_speed}"
+            );
+            assert!(
+                state[20] > 0.5,
+                "{label}: symmetric apex landing on mixed-material seam should sleep"
+            );
+            assert!(
+                (pos.y - 2.998).abs() < 0.01,
+                "{label}: apex-balanced center y={} should stay near 2.998",
+                pos.y
+            );
+        }
+    }
+
+    #[test]
+    fn merged_solid_resolves_material_by_contact_source() {
+        // 几何统一合并后，单个合并世界盒覆盖世界地面与静态平台两种材质；接触点按所在
+        // 来源盒取材质，不能把其中一个材质套用到整个合并盒。
+        let static_box = {
+            let mut fixed = make_body([0.5, -0.5, 0.0], [0.5, 0.5, 1.0], 1.0);
+            fixed[24] = 1.0;
+            fixed[17] = 0.8;
+            fixed[18] = 0.5;
+            fixed
+        };
+        let world = world_box([-1.0, -1.0, -1.0], [0.0, 0.0, 1.0]);
+        let params = make_params_full([0.0, -9.81, 0.0], DT, 0.0, 0.0, 0.8, 0.0);
+        let (bodies, decoded_world, step_params) =
+            decode_step_inputs(&static_box, &world, &[], &params).unwrap();
+        let (solids, absorbed) = build_step_solids(&bodies, &decoded_world, &step_params);
+        assert_eq!(solids.len(), 1, "world + coplanar static half must merge into one box");
+        assert_eq!(absorbed, vec![true], "axis-aligned static box must be absorbed");
+        let solid = &solids[0];
+        let (rest_world, friction_world) = solid.material_at(Vec3::new(-0.5, 0.0, 0.0));
+        assert!(
+            (rest_world - 0.0).abs() < 1e-6 && (friction_world - 0.8).abs() < 1e-6,
+            "world region material mismatch: rest={rest_world} friction={friction_world}"
+        );
+        let (rest_static, friction_static) = solid.material_at(Vec3::new(0.5, 0.0, 0.0));
+        assert!(
+            (rest_static - 0.8).abs() < 1e-6 && (friction_static - 0.5).abs() < 1e-6,
+            "static region material mismatch: rest={rest_static} friction={friction_static}"
+        );
+        // 接缝/重叠点的选择必须确定（同一材质重复查询一致）。
+        let seam_first = solid.material_at(Vec3::new(0.0, 0.0, 0.0));
+        let seam_second = solid.material_at(Vec3::new(0.0, 0.0, 0.0));
+        assert_eq!(seam_first, seam_second, "material lookup at seam must be deterministic");
+        assert!(
+            (seam_first.0 - 0.0).abs() < 1e-6 && (seam_first.1 - 0.8).abs() < 1e-6
+                || (seam_first.0 - 0.8).abs() < 1e-6 && (seam_first.1 - 0.5).abs() < 1e-6,
+            "seam material must come from one of the source boxes: {seam_first:?}"
+        );
+    }
+
+    #[test]
+    fn merge_world_boxes_preserves_union_and_removes_seams() {
+        let floor = [
+            world_box([-1.0, -1.0, -1.0], [0.0, 0.0, 0.0]),
+            world_box([0.0, -1.0, -1.0], [1.0, 0.0, 0.0]),
+            world_box([-1.0, -1.0, 0.0], [0.0, 0.0, 1.0]),
+            world_box([0.0, -1.0, 0.0], [1.0, 0.0, 1.0]),
+        ]
+        .concat();
+        let merged = merge_world_boxes(&decode_world(&floor).unwrap());
+        assert_eq!(merged.len(), 1, "2x2 adjacent floor blocks must merge into one box");
+        let b = merged[0];
+        assert!((b.min.x + 1.0).abs() < 1e-9 && (b.max.x - 1.0).abs() < 1e-9);
+        assert!((b.min.y + 1.0).abs() < 1e-9 && b.max.y.abs() < 1e-9);
+        assert!((b.min.z + 1.0).abs() < 1e-9 && (b.max.z - 1.0).abs() < 1e-9);
+
+        // 整块 + 相邻上半砖：顶面同为 y=0 但 Y 范围不同。分层合并后公共顶层
+        // [-1,1]×[-0.5,0] 合并成一个盒，底层保留为 [-1,0]×[-1,-0.5]；并集体积不变。
+        let partial = [
+            world_box([-1.0, -1.0, -1.0], [0.0, 0.0, 1.0]),
+            world_box([0.0, -0.5, -1.0], [1.0, 0.0, 1.0]),
+        ]
+        .concat();
+        let merged_partial = merge_world_boxes(&decode_world(&partial).unwrap());
+        assert_eq!(
+            merged_partial.len(),
+            2,
+            "full block + top slab should become a merged top layer plus the lower layer"
+        );
+        let top = merged_partial
+            .iter()
+            .find(|b| (b.min.y + 0.5).abs() < 1e-9)
+            .expect("top layer at y[-0.5,0]");
+        assert!(
+            (top.min.x + 1.0).abs() < 1e-9
+                && (top.max.x - 1.0).abs() < 1e-9
+                && top.max.y.abs() < 1e-9
+                && (top.min.z + 1.0).abs() < 1e-9
+                && (top.max.z - 1.0).abs() < 1e-9,
+            "top layer must span both the full block and the top slab: {:?}",
+            top
+        );
+        let bottom = merged_partial
+            .iter()
+            .find(|b| (b.min.y + 1.0).abs() < 1e-9)
+            .expect("bottom layer at y[-1,-0.5]");
+        assert!(
+            (bottom.min.x + 1.0).abs() < 1e-9
+                && bottom.max.x.abs() < 1e-9
+                && (bottom.max.y + 0.5).abs() < 1e-9,
+            "lower layer must remain the full block's left part: {:?}",
+            bottom
+        );
+        let volume: f64 = merged_partial
+            .iter()
+            .map(|b| (b.max.x - b.min.x) * (b.max.y - b.min.y) * (b.max.z - b.min.z))
+            .sum();
+        assert!((volume - 3.0).abs() < 1e-9, "merged union volume must stay 3, got {volume}");
+
+        let gap = [
+            world_box([-2.0, -1.0, -1.0], [-1.0, 0.0, 1.0]),
+            world_box([0.0, -1.0, -1.0], [1.0, 0.0, 1.0]),
+        ]
+        .concat();
+        assert_eq!(
+            merge_world_boxes(&decode_world(&gap).unwrap()).len(),
+            2,
+            "blocks separated by a gap must not merge"
+        );
+
+        let stack = [
+            world_box([-1.0, -1.0, -1.0], [1.0, 0.0, 1.0]),
+            world_box([-1.0, 0.0, -1.0], [1.0, 1.0, 1.0]),
+        ]
+        .concat();
+        let merged_stack = merge_world_boxes(&decode_world(&stack).unwrap());
+        assert_eq!(merged_stack.len(), 1, "vertically stacked blocks should merge");
+        assert!((merged_stack[0].min.y + 1.0).abs() < 1e-9);
+        assert!((merged_stack[0].max.y - 1.0).abs() < 1e-9);
+
+        let mixed = [
+            world_box([-1.0, -1.0, -1.0], [1.0, 0.0, 1.0]),
+            world_box([0.0, -1.0, 0.0], [2.0, 0.0, 2.0]),
+        ]
+        .concat();
+        assert_eq!(
+            merge_world_boxes(&decode_world(&mixed).unwrap()).len(),
+            2,
+            "boxes whose other-axis intervals differ must not merge"
+        );
+    }
+
+
+
 }

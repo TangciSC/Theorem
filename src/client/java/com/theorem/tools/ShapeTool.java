@@ -19,6 +19,7 @@ import com.theorem.ide.TheoremConfig;
 import com.theorem.physics.PhysicsBinding;
 import com.theorem.physics.PhysicsMath;
 import com.theorem.physics.PhysicsScene;
+import com.theorem.physics.PhysicsWorld;
 import com.theorem.physics.RigidBodySpec;
 import com.theorem.physics.ColliderParts;
 import com.theorem.physics.CollisionVoxelizer;
@@ -29,6 +30,7 @@ import imgui.moulberry92.ImGui;
 
 import net.minecraft.client.Minecraft;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.phys.Vec3;
 
 public class ShapeTool extends AbstractVoxelTool {
@@ -738,8 +740,9 @@ public class ShapeTool extends AbstractVoxelTool {
             return null;
         }
         List<RigidBodySpec> specs = new ArrayList<>(shapes.size());
+        Level level = Minecraft.getInstance().level;
         for (int i = 0; i < shapes.size(); i++) {
-            RigidBodySpec spec = buildRigidBodySpec(i, shapes.get(i));
+            RigidBodySpec spec = buildRigidBodySpec(i, shapes.get(i), level);
             if (spec == null) {
                 physicsError = I18n.get("tool.shape.physics.error.start");
                 return null;
@@ -770,7 +773,7 @@ public class ShapeTool extends AbstractVoxelTool {
      * 超球/超柱、非解析盒）→局部凸包（QuickHull3D）；平滑曲面（球、胶囊）、
      * 空心壳与凹形（圆环/圆管）→局部网格体素化并贪心合并为多个局部 OBB（带尖角球护块）。
      */
-    private RigidBodySpec buildRigidBodySpec(int index, ShapeData sd) {
+    private RigidBodySpec buildRigidBodySpec(int index, ShapeData sd, Level level) {
         MeshResult outer = computeSingleShape(sd, Vec3.ZERO);
         if (outer == null || outer.vertices == null || outer.vertices.length == 0
             || outer.faces == null || outer.faces.length == 0) {
@@ -900,15 +903,18 @@ public class ShapeTool extends AbstractVoxelTool {
         }
         // 理想对称摆放（尖顶朝下、正二十面体以棱着地等）处于不稳定平衡，确定性求解器在
         // 零扰动下会停在平衡点；真实物体总有微小的摆放不水平。只有“初始接触是退化的
-        // 点/棱、且质心投影正好落在接触凸包内”的对称平衡才需要扰动：此时对静止放置
-        // （初始线/角速度全 0）的动态刚体施加恰好 1° 的确定性初始倾角，并抬升使最低可视点
-        // 高度不变（不穿地、不注入能量）。平底稳定支撑（底面朝下的锥/棱锥/柱、顶面平放的
-        // 截锥等）与已经倾斜的不稳定姿态（重力已会产生力矩）都不加倾角，保持输入姿态，
-        // 避免稳定物体无意义地摇摆数十秒。有初始速度（抛掷）的刚体不施加该扰动。
+        // 点/棱、质心投影正好落在接触凸包内，**并且该支撑确实已经接触世界碰撞面**”的
+        // 对称平衡才需要扰动：此时对静止放置（初始线/角速度全 0）的动态刚体施加恰好 1°
+        // 的确定性初始倾角，并抬升使最低可视点高度不变（不穿地、不注入能量）。平底稳定
+        // 支撑（底面朝下的锥/棱锥/柱、顶面平放的截锥等）与已经倾斜的不稳定姿态（重力已会
+        // 产生力矩）都不加倾角，保持输入姿态，避免稳定物体无意义地摇摆数十秒。有初始速度
+        // （抛掷）的刚体不施加该扰动；**悬空（哪怕零初速、即将垂直下落）的刚体也不施加**，
+        // 否则接触点正对质心的垂直落体会在生成时被偷偷倾斜，落地后异常偏转/水平漂移。
         if (!sd.physicsFixed
             && sd.initialVelX == 0f && sd.initialVelY == 0f && sd.initialVelZ == 0f
             && sd.initialAngVelX == 0f && sd.initialAngVelY == 0f && sd.initialAngVelZ == 0f
-            && initialSupportIsDegenerateEquilibrium(orientation, centered)) {
+            && initialSupportIsDegenerateEquilibrium(orientation, centered)
+            && initialSupportRestsOnWorld(level, position, orientation, halfExtents, centered)) {
             applyPlacementTilt(position, orientation, centered);
         }
         return new RigidBodySpec(position, orientation, halfExtents, linearVelocity, angularVelocity,
@@ -1003,6 +1009,76 @@ public class ShapeTool extends AbstractVoxelTool {
             }
         }
         return distanceToSegment2d(0.0, 0.0, hull[a], hull[b]) <= tol;
+    }
+
+    /**
+     * 初始退化支撑是否确实落在世界碰撞面上。用与物理步进相同的实际方块碰撞盒
+     * （{@link PhysicsWorld#collectBoxes}）判断，因而台阶、栅栏、楼梯等非整格碰撞形状
+     * 也按真实支撑判断。悬空或下方无支撑时返回 false——这类刚体应由重力自然下落，不能
+     * 预加用于打破对称平衡的 1° 摆放倾角（否则接触点正对质心的垂直落体会异常偏转）。
+     */
+    private static boolean initialSupportRestsOnWorld(Level level, float[] position,
+                                                      float[] orientation, float[] halfExtents,
+                                                      List<Point3d> localVertices) {
+        if (level == null || localVertices.isEmpty()) return false;
+        float[] probeState = new float[PhysicsBinding.BODY_STRIDE];
+        System.arraycopy(position, 0, probeState, 0, 3);
+        System.arraycopy(orientation, 0, probeState, 3, 4);
+        System.arraycopy(halfExtents, 0, probeState, 7, 3);
+        // 速度/角速度保持 0，仅按静态 AABB 查询周围的实际方块碰撞盒（余量 0.25 m）。
+        float[] boxes;
+        try {
+            boxes = PhysicsWorld.collectBoxes(level, probeState, 0.0, null);
+        } catch (RuntimeException e) {
+            return false; // 查询失败时保守地不注入扰动
+        }
+        return initialSupportRestsOnBoxes(position, orientation, localVertices, boxes);
+    }
+
+    /**
+     * {@link #initialSupportRestsOnWorld} 的纯几何部分（便于自动化验证）：世界碰撞盒
+     * 数组每盒 6 个 float。要求所有最低层可视顶点各自落在某个同高（±1 mm）碰撞盒顶面
+     * 的水平范围内；只要有一个最低点悬空/伸出支撑面，就不算已支撑。
+     */
+    private static boolean initialSupportRestsOnBoxes(float[] position, float[] orientation,
+                                                      List<Point3d> localVertices, float[] boxes) {
+        if (boxes == null || boxes.length == 0 || localVertices.isEmpty()) return false;
+        double[] m = PhysicsMath.rotationMatrix(orientation);
+        int n = localVertices.size();
+        double[] xs = new double[n];
+        double[] ys = new double[n];
+        double[] zs = new double[n];
+        double minY = Double.POSITIVE_INFINITY;
+        double maxY = Double.NEGATIVE_INFINITY;
+        for (int i = 0; i < n; i++) {
+            Point3d p = localVertices.get(i);
+            xs[i] = position[0] + m[0] * p.x + m[1] * p.y + m[2] * p.z;
+            ys[i] = position[1] + m[3] * p.x + m[4] * p.y + m[5] * p.z;
+            zs[i] = position[2] + m[6] * p.x + m[7] * p.y + m[8] * p.z;
+            minY = Math.min(minY, ys[i]);
+            maxY = Math.max(maxY, ys[i]);
+        }
+        double heightTol = 1.0e-4 * Math.max(1.0, maxY - minY);
+        final double contactTol = 1.0e-3;
+        final double horizontalTol = 1.0e-4;
+        int lowestCount = 0;
+        for (int i = 0; i < n; i++) {
+            if (ys[i] > minY + heightTol) continue;
+            lowestCount++;
+            boolean supported = false;
+            for (int b = 0; b + PhysicsBinding.WORLD_BOX_STRIDE <= boxes.length;
+                 b += PhysicsBinding.WORLD_BOX_STRIDE) {
+                double top = boxes[b + 4];
+                if (Math.abs(ys[i] - top) > contactTol + heightTol) continue;
+                if (xs[i] >= boxes[b] - horizontalTol && xs[i] <= boxes[b + 3] + horizontalTol
+                    && zs[i] >= boxes[b + 2] - horizontalTol && zs[i] <= boxes[b + 5] + horizontalTol) {
+                    supported = true;
+                    break;
+                }
+            }
+            if (!supported) return false;
+        }
+        return lowestCount > 0;
     }
 
     private static double[][] convexHull2d(List<double[]> points) {

@@ -53,6 +53,8 @@ public final class PhysicsScene {
      * 均匀分布在整个固定步内而不是在步末停住。
      */
     private float traceTimeSpan = 1.0f;
+    /** 每个刚体独立保存的睡眠期世界碰撞盒基线（按下标）；用于方块变化唤醒。 */
+    private float[][] sleepingWorldBoxesByBody;
     private boolean paused = false;
     private long lastNanos = -1L;
     /** 最近一次固定步完成后的模拟时间（秒）。物理状态最多比渲染目标领先一个固定步。 */
@@ -76,6 +78,7 @@ public final class PhysicsScene {
         }
         this.specs = new ArrayList<>(specs);
         this.bodyCount = this.specs.size();
+        this.sleepingWorldBoxesByBody = new float[this.bodyCount][];
         this.collisionParts = buildCollisionParts(this.specs);
         this.state = buildInitialState(this.specs);
         this.previous = this.state;
@@ -194,6 +197,7 @@ public final class PhysicsScene {
         lastTrace = null;
         traceSampleCount = 0;
         traceTimeSpan = 1.0f;
+        java.util.Arrays.fill(sleepingWorldBoxesByBody, null);
         renderTarget = simTime;
         interpolationAlpha = 1.0f;
         lastNanos = -1L;
@@ -219,6 +223,8 @@ public final class PhysicsScene {
             lastTrace = null;
             traceSampleCount = 0;
             traceTimeSpan = 1.0f;
+            // 注意：不要清空 sleepingWorldBoxesByBody——暂停期间世界方块可能被改动，
+            // 保留基线才能在恢复后的第一帧检测到并唤醒受影响睡眠体。
             renderTarget = simTime;
             interpolationAlpha = 1.0f;
         }
@@ -296,6 +302,7 @@ public final class PhysicsScene {
         if (stepsToRun <= 0) {
             interpolationAlpha = PhysicsTime.interpolationAlpha(
                 renderTarget, simTime, FIXED_STEP_SECONDS);
+            wakeSleepingOnWorldChange(worldBoxQuery);
             return;
         }
 
@@ -401,6 +408,7 @@ public final class PhysicsScene {
         }
         interpolationAlpha = PhysicsTime.interpolationAlpha(
             renderTarget, simTime, FIXED_STEP_SECONDS);
+        wakeSleepingOnWorldChange(worldBoxQuery);
     }
 
     /**
@@ -423,6 +431,52 @@ public final class PhysicsScene {
         lastError = e.getMessage() != null ? e.getMessage() : e.toString();
         paused = true;
         lastNanos = -1L;
+    }
+
+    /**
+     * 世界方块被放置/挖掉/改变碰撞形状时唤醒附近的睡眠刚体。
+     *
+     * <p>每个睡眠动态刚体独立保存其附近的世界碰撞盒基线（按刚体下标索引）：每帧对该
+     * 刚体做一次 horizon=0 的小范围查询（余量 0.25 m），若基线存在且碰撞盒列表变化，
+     * 只唤醒该刚体（清零休眠计时，姿态/速度不变）；首次观察为睡眠（刚入睡）只建立
+     * 基线。按体保存避免“同帧另一刚体入睡/醒来导致整体集合变化时漏掉持续睡眠体的
+     * 世界变化”，也避免任一睡眠体附近变化就唤醒全部睡眠体。仅碰撞形状变化触发；
+     * 材质替换但碰撞盒相同不唤醒。唤醒在帧末进行，该刚体从下一帧开始受重力/碰撞
+     * （≤1 帧延迟）。有睡眠刚体时每帧多一次按体的世界查询。
+     */
+    private void wakeSleepingOnWorldChange(WorldBoxQuery worldBoxQuery) {
+        float[] wokenState = null;
+        for (int i = 0; i < bodyCount; i++) {
+            if (!isSleeping(i)) {
+                sleepingWorldBoxesByBody[i] = null;
+                continue;
+            }
+            int base = i * PhysicsBinding.BODY_STRIDE;
+            float[] singleState = new float[PhysicsBinding.BODY_STRIDE];
+            System.arraycopy(state, base, singleState, 0, PhysicsBinding.BODY_STRIDE);
+            float[] boxes;
+            try {
+                boxes = worldBoxQuery.collect(singleState, 0.0, 0.0);
+                if (boxes == null) boxes = new float[0];
+            } catch (RuntimeException e) {
+                pauseOnError(e);
+                return;
+            }
+            float[] previous = sleepingWorldBoxesByBody[i];
+            if (previous == null) {
+                sleepingWorldBoxesByBody[i] = boxes;
+                continue;
+            }
+            if (!java.util.Arrays.equals(previous, boxes)) {
+                if (wokenState == null) wokenState = state.clone();
+                wokenState[base + 19] = 0.0f;
+                wokenState[base + 20] = 0.0f;
+                sleepingWorldBoxesByBody[i] = null;
+            }
+        }
+        if (wokenState != null) {
+            state = wokenState;
+        }
     }
 
     private float[] buildParams() {
