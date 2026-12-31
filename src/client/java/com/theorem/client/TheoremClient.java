@@ -7,11 +7,13 @@ import com.theorem.ide.TheoremIDE;
 import com.theorem.ide.TheoremConfig;
 import com.theorem.ide.ScriptFileBrowser;
 import com.theorem.i18n.I18n;
+import com.theorem.mcp.TheoremMcp;
 import com.theorem.tools.ToolRegistry;
 import com.theorem.tools.mimic.OrthoGizmoHud;
 import com.theorem.tools.timeline.TimelineWindow;
 
 import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLifecycleEvents;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
@@ -39,7 +41,12 @@ public class TheoremClient implements ClientModInitializer {
             try {
                 com.theorem.tools.timeline.SimClockDriver.tick();
             } catch (Throwable ignored) {}
+            // MCP：外部请求经主线程队列执行工具
+            try {
+                TheoremMcp.tick();
+            } catch (Throwable ignored) {}
         });
+        ClientLifecycleEvents.CLIENT_STOPPING.register(client -> TheoremMcp.shutdown());
 
         // 每次进入世界:聊天栏提示安装 Sodium 并关闭方块面剔除(仅引导)
         ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> {
@@ -84,5 +91,7 @@ public class TheoremClient implements ClientModInitializer {
             frame -> com.theorem.tools.nodegraph.NodeEditorWindow.onTimelineFrameChanged());
         com.theorem.tools.nodegraph.NodeAnimBridge.installAll();
 
+        // 本地 MCP 服务：配置 enabled=true 时在客户端启动后监听 127.0.0.1。
+        TheoremMcp.init();
     }
 }

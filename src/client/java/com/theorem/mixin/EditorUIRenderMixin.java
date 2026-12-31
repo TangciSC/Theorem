@@ -5,6 +5,7 @@ import com.theorem.ide.TheoremConfig;
 import com.theorem.ide.TheoremIDE;
 import com.theorem.ide.ConfigScreen;
 import com.theorem.ide.ThemeTestWindow;
+import com.theorem.mcp.McpStatusWindow;
 import com.theorem.tools.timeline.TimelineWindow;
 import com.theorem.ui.TheoremTheme;
 
@@ -50,6 +51,7 @@ public class EditorUIRenderMixin {
         try {
             TheoremIDE.render();
             ConfigScreen.render();
+            McpStatusWindow.render();
             // 主题测试页：与其它顶层窗口平级（顶层窗口不得嵌套在别的 begin/end 之内）
             ThemeTestWindow.render();
             com.theorem.client.ModContext.INSTANCE.assemblageWindow.render();

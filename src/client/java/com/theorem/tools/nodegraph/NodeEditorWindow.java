@@ -287,21 +287,6 @@ public class NodeEditorWindow {
     private int hoverNode = -1, hoverPort = -1;
     private boolean hoverPortOut = false;
     private boolean dirty = false;
-    /**
-     * AI 面板与本编辑器的桥：AI 改图前拍撤销快照、改完标脏并刷新预览。
-     *
-     * <p>放在字段初始化里是因为它只捕获 {@code this}，无需构造期注入；
-     * 这样 {@code pushUndo()} 的私有性也得以保留（不必为 AI 放开访问）。
-     */
-    private final com.theorem.tools.nodegraph.ai.AiPanel.UndoBridge aiBridge =
-        new com.theorem.tools.nodegraph.ai.AiPanel.UndoBridge() {
-            @Override public void pushUndo() { NodeEditorWindow.this.pushUndo(); }
-            @Override public void onGraphChanged() {
-                dirty = true;
-                preview.invalidateEvalCache();
-                preview.invalidateAllPreviews();
-            }
-        };
     /** 本帧节点体内嵌属性控件矩形(画布相对坐标, 输入仲裁用)。 */
     private final List<float[]> widgetRects = new ArrayList<>();
 
@@ -594,16 +579,6 @@ public class NodeEditorWindow {
             renderStatusBar();
         });
 
-        // AI 面板必须在这里渲染 —— 即**节点编辑器窗口之外**。
-        //
-        // 原因（用户实测 bug）：AI 面板是个独立顶层窗口，原先我把它放在上面 begin()/end() 的
-        // **内部**调用，等于在"节点编辑器窗口还开着"的时候又开一个窗口。两者被 dock 到同一
-        // 区域时，ImGui 的窗口层级会在帧内来回翻转 —— 表现为整个界面闪烁且所有控件点不动。
-        // 顶层窗口必须与其它顶层窗口平级，嵌套开启是非法用法。
-        //
-        // 放在这里还有个好处：节点编辑器关闭时 AI 面板仍可见（agent 继续推进），
-        // 用户可以一边看日志一边操作别处。
-        com.theorem.tools.nodegraph.ai.AiPanel.render(graph, aiBridge);
     }
 
     // ==================================================================
@@ -698,11 +673,6 @@ public class NodeEditorWindow {
         ImGui.sameLine();
         if (ImGui.button(I18n.get("graph_editor.export_item"))) exportToItem();
         if (ImGui.isItemHovered()) ImGuiSafe.setTooltip(I18n.get("graph_editor.export_item_tip"));
-        ImGui.sameLine();
-        if (ImGui.button(I18n.get("graph_editor.ai.button"))) {
-            com.theorem.tools.nodegraph.ai.AiPanel.toggle();
-        }
-        if (ImGui.isItemHovered()) ImGuiSafe.setTooltip(I18n.get("graph_editor.ai.button_tip"));
         ImGui.sameLine();
         if (ImGui.button(I18n.get("graph_editor.timeline.open"))) {
             TimelineWindow.toggle();

@@ -37,12 +37,14 @@ mod mesh;
 mod metaball;
 mod misc;
 mod noise;
+mod physics;
 
 pub use color::*;
 pub use mesh::*;
 pub use metaball::*;
 pub use misc::*;
 pub use noise::*;
+pub use physics::*;
 
 // ==================================================================
 // 错误码（Java 侧 FfmStatus 必须与此保持一致）

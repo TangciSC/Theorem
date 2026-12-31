@@ -2,6 +2,7 @@ package com.theorem.ide;
 
 import com.mojang.blaze3d.Blaze3D;
 import com.theorem.i18n.I18n;
+import com.theorem.mcp.McpStatusWindow;
 import com.theorem.ui.ImGuiSafe;
 import imgui.moulberry92.ImGui;
 
@@ -14,6 +15,9 @@ public class TheoremMenuEntry {
             }
             if (ImGui.menuItem(I18n.get("menu.config"))) {
                 ConfigScreen.open();
+            }
+            if (ImGui.menuItem(I18n.get("menu.mcp"))) {
+                McpStatusWindow.open();
             }
             // 细模式（薄区域实验）总开关：勾选态 = 当前是否开启。
             // 放在菜单里而不是配置窗口，是为了能一边画一边开关做 A/B 对比。

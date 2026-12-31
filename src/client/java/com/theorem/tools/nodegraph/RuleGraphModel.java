@@ -2009,7 +2009,7 @@ public final class RuleGraphModel {
         //                        inertia@5、jitter@6（属性从 row 7 起）
         //
         // ⚠️ eval 里的 floatProp 兜底默认必须与 WidgetSpec.defaultVal 逐一相同：
-        //    GraphTools.addNode 不写默认值，两者不一致会让 AI 建图与 UI 显示不符。
+        //    新建节点时不写默认值，两者不一致会让编辑显示与求值兜底不符。
         // ⚠️ 本节点必须同时出现在 RuleEvaluator.COORD_DEFAULT_TYPES 里，
         //    否则 Vector 不接线时坐标为 undef、整个节点在零向量上空转。
         new NodeTypeDef("flow_field_noise", "graph_editor.node.flow_field_noise", "graph_editor.category.data", CAT_DATA,
@@ -2579,7 +2579,7 @@ public final class RuleGraphModel {
      * 整数属性读取。
      *
      * <p><b>null 守卫是性能关键，不是防御式编程</b>：props 缺键是**常态** ——
-     * 新建节点（`GraphTools.addNode` / `NodeEditorWindow.addNodeAt`）不写默认值，
+     * 新建节点（`NodeEditorWindow.addNodeAt`）不写默认值，
      * 控件只在用户真的拖过滑条时才写入。因此每个"没碰过的参数"在**每一次逐元素求值**里
      * 都会走到这里。缺了守卫就会走下面的 `catch`：`String.valueOf(null)` → `"null"`
      * → `parseInt` 抛 `NumberFormatException`（构造+填栈约 600~690ns）。

@@ -28,3 +28,4 @@ patina_lib = { path = "../patina_lib" }
 aetherflow_lib = { path = "../aetherflow_lib" }
 magnet_lib = { path = "../magnet_lib" }
 voxelshader_lib = { path = "../voxelshader_lib" }
+physics_lib = { path = "../physics_lib" }

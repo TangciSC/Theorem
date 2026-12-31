@@ -16,10 +16,18 @@ import com.theorem.tools.shared.VoxelizationHelper;
 import com.theorem.tools.shared.WireframeUtils;
 import com.theorem.i18n.I18n;
 import com.theorem.ide.TheoremConfig;
+import com.theorem.physics.PhysicsBinding;
+import com.theorem.physics.PhysicsMath;
+import com.theorem.physics.PhysicsScene;
+import com.theorem.physics.RigidBodySpec;
+import com.theorem.physics.ColliderParts;
+import com.theorem.physics.CollisionVoxelizer;
+import com.theorem.physics.MassProperties;
 
 import com.theorem.ui.ImGuiSafe;
 import imgui.moulberry92.ImGui;
 
+import net.minecraft.client.Minecraft;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.world.phys.Vec3;
 
@@ -46,6 +54,14 @@ public class ShapeTool extends AbstractVoxelTool {
         boolean splitAxes = false, hollow = false;
         int hollowThickness = 1;
 
+        // 物理选项：初始/材质参数在开始或重置模拟时生成刚体；不影响网格几何。
+        float mass = 1.0f;
+        float restitution = 0.2f;
+        float friction = 0.5f;
+        float initialVelX, initialVelY, initialVelZ;
+        float initialAngVelX, initialAngVelY, initialAngVelZ;
+        boolean physicsFixed = false;
+
         ShapeData(int mode) { this.shapeMode = mode; }
 
         int hashParams() {
@@ -64,6 +80,26 @@ public class ShapeTool extends AbstractVoxelTool {
             h = 31*h+(splitAxes?1:0); h = 31*h+(hollow?1:0); h = 31*h+hollowThickness;
             return h;
         }
+
+        /** 深拷贝，包含物理选项；撤销快照与物理刚体生成共用。 */
+        ShapeData copy() {
+            ShapeData c = new ShapeData(shapeMode);
+            c.radius = radius; c.height = height; c.exponent = exponent;
+            c.innerRadius = innerRadius; c.capHeight = capHeight; c.baseSize = baseSize;
+            c.sides = sides; c.segments = segments;
+            c.ringMajorR = ringMajorR; c.ringMinorR = ringMinorR;
+            c.ringSegs = ringSegs; c.ringTubeSegs = ringTubeSegs;
+            c.coneTopR = coneTopR; c.coneBottomR = coneBottomR;
+            c.pitch = pitch; c.yaw = yaw; c.roll = roll;
+            c.stretchX = stretchX; c.stretchY = stretchY; c.stretchZ = stretchZ;
+            c.splitAxes = splitAxes; c.hollow = hollow; c.hollowThickness = hollowThickness;
+            c.mass = mass; c.restitution = restitution; c.friction = friction;
+            c.initialVelX = initialVelX; c.initialVelY = initialVelY; c.initialVelZ = initialVelZ;
+            c.initialAngVelX = initialAngVelX; c.initialAngVelY = initialAngVelY;
+            c.initialAngVelZ = initialAngVelZ;
+            c.physicsFixed = physicsFixed;
+            return c;
+        }
     }
 
     private static class MeshResult { final Point3d[] vertices; final int[][] faces; MeshResult(Point3d[] v, int[][] f) { vertices = v; faces = f; } }
@@ -75,6 +111,23 @@ public class ShapeTool extends AbstractVoxelTool {
     private Point3d[] cachedHollowVertices; private int[][] cachedHollowFaces;
 
     private int selectedIndex = -1;
+
+    // ---- 刚体物理控制页状态（不参与形状网格哈希，也不持久化） ----
+    private boolean physicsPageOpen = false;
+    private PhysicsScene physicsScene = null;
+    private String physicsError = null;
+    private String physicsNotice = null;
+    private final float[] physicsAcceleration = {0.0f, -9.81f, 0.0f};
+    private float physicsLinearDamping = 0.05f;
+    private float physicsAngularDamping = 0.1f;
+    private float physicsWorldFriction = 0.8f;
+    private float physicsWorldRestitution = 0.0f;
+    private static final float[][] PHYSICS_COLORS = {
+        {0.20f, 0.85f, 1.00f}, {1.00f, 0.60f, 0.20f}, {0.35f, 0.95f, 0.45f},
+        {1.00f, 0.35f, 0.75f}, {1.00f, 0.90f, 0.30f}, {0.40f, 0.55f, 1.00f},
+        {1.00f, 0.35f, 0.35f}, {0.65f, 1.00f, 0.35f}, {0.20f, 0.95f, 0.75f},
+        {1.00f, 0.55f, 0.75f}, {0.70f, 0.50f, 1.00f}, {1.00f, 0.78f, 0.35f}
+    };
 
     private final ToolPresetWidget presetWidget = new ToolPresetWidget("shape",
         tag -> { loadSettings(tag); },
@@ -121,8 +174,43 @@ public class ShapeTool extends AbstractVoxelTool {
 
     @Override
     public void render(AxiomWorldRenderContext ctx) {
+        if (physicsPageOpen) {
+            if (physicsScene != null) {
+                physicsScene.advance(Minecraft.getInstance().level);
+                renderPhysicsBodies(ctx);
+            } else {
+                // 控制页已打开但尚未开始模拟：只显示形状线框，不显示可拖拽 gizmo，
+                // 与“物理页内不编辑形状”的语义一致。
+                gizmoList.updateGizmos(ctx);
+                drawWireframe(ctx);
+            }
+            return;
+        }
         gizmoList.updateGizmos(ctx); gizmoList.renderGizmos(ctx); drawWireframe(ctx);
         var hit = Tool.raycastBlock(); if (hit != null) Tool.renderRaycastOverlay(ctx, hit);
+    }
+
+    private void renderPhysicsBodies(AxiomWorldRenderContext ctx) {
+        if (physicsScene == null) return;
+        float alpha = physicsScene.getInterpolationAlpha();
+        float lineWidth = TheoremConfig.getWireframeLineWidth();
+        for (int i = 0; i < physicsScene.getBodyCount(); i++) {
+            RigidBodySpec spec = physicsScene.getSpec(i);
+            Point3d[] verts = physicsScene.transformedVertices(i, alpha);
+            // 休眠刚体调暗，便于观察哪些物体已稳定。
+            float shade = physicsScene.isSleeping(i) ? 0.55f : 1.0f;
+            float r = spec.color[0] * shade;
+            float g = spec.color[1] * shade;
+            float b = spec.color[2] * shade;
+            if (physicsScene.isStatic(i)) {
+                // 固定（静态）刚体混入冷灰色，和活动/休眠刚体区分。
+                r = 0.35f * r + 0.65f * 0.68f;
+                g = 0.35f * g + 0.65f * 0.74f;
+                b = 0.35f * b + 0.65f * 0.84f;
+            }
+            WireframeUtils.renderThickEdges(ctx, verts, spec.edges,
+                r, g, b, r, g, b, 0.88f, lineWidth);
+        }
     }
 
     private static Set<Long> extractAllEdges(int[][] faces) {
@@ -399,7 +487,8 @@ public class ShapeTool extends AbstractVoxelTool {
             }
         }
         List<int[]> fs = new ArrayList<>();
-        for (int ti = 0; ti < slices; ti++) { int nt = (ti+1)%slices; fs.add(new int[]{0,2+ti,2+nt}); }
+        // 顶盖须与侧面同向朝外（此前顺序朝内，会让球/超球的体积质心系统性偏移）。
+        for (int ti = 0; ti < slices; ti++) { int nt = (ti+1)%slices; fs.add(new int[]{0,2+nt,2+ti}); }
         for (int ti = 0; ti < slices; ti++) { int nt = (ti+1)%slices; fs.add(new int[]{1,2+stacks*slices+nt,2+stacks*slices+ti}); }
         for (int si = 0; si < stacks; si++) {
             for (int ti = 0; ti < slices; ti++) {
@@ -458,7 +547,8 @@ public class ShapeTool extends AbstractVoxelTool {
         for(int ti=0;ti<slices;ti++){double th=ti*Math.PI*2/slices;double sx=sphPow(Math.cos(th),e)*sr,sz=sphPow(Math.sin(th),e)*sr;
         Point3d pt=new Point3d(sx*Math.signum(Math.cos(th)),sy,sz*Math.signum(Math.sin(th)));rotatePoint(sd,pt);vs[vi++]=new Point3d(cx+pt.x,cy+pt.y,cz+pt.z);}}
         List<int[]> fs=new ArrayList<>();
-        for(int ti=0;ti<slices;ti++){int nt=(ti+1)%slices;fs.add(new int[]{0,2+ti,2+nt});}
+        // 顶盖朝外（与 computeSphere 的修正一致）。
+        for(int ti=0;ti<slices;ti++){int nt=(ti+1)%slices;fs.add(new int[]{0,2+nt,2+ti});}
         for(int ti=0;ti<slices;ti++){int nt=(ti+1)%slices;fs.add(new int[]{1,2+stacks*slices+nt,2+stacks*slices+ti});}
         for(int si=0;si<stacks;si++)for(int ti=0;ti<slices;ti++){int nt=(ti+1)%slices;int a=2+si*slices+ti,b=2+si*slices+nt,c=2+(si+1)*slices+ti,d=2+(si+1)*slices+nt;fs.add(new int[]{a,b,d,c});}
         return new MeshResult(vs,fs.toArray(new int[0][]));
@@ -487,9 +577,10 @@ public class ShapeTool extends AbstractVoxelTool {
         for(int si=hemiSegs;si>=1;si--){double phi=si*Math.PI/2/hemiSegs;double ry=Math.sin(phi)*r,yOff=Math.cos(phi)*r;for(int ti=0;ti<segs;ti++){double th=ti*Math.PI*2/segs;Point3d p=new Point3d(Math.cos(th)*ry,-hh-yOff,Math.sin(th)*ry);rotatePoint(sd,p);vl.add(new Point3d(cx+p.x,cy+p.y,cz+p.z));}}
         Point3d ba=new Point3d(0,-hh-r,0); rotatePoint(sd,ba); int botApex=vl.size(); vl.add(new Point3d(cx+ba.x,cy+ba.y,cz+ba.z));
 
-        int topRing0=topApex+1; for(int ti=0;ti<segs;ti++){int nt=(ti+1)%segs;fs.add(new int[]{topApex,topRing0+ti,topRing0+nt});}
+        // 胶囊两端球冠的绕序朝外（此前朝内，体积偏小；质心因对称未偏）。
+        int topRing0=topApex+1; for(int ti=0;ti<segs;ti++){int nt=(ti+1)%segs;fs.add(new int[]{topApex,topRing0+nt,topRing0+ti});}
         int ringCount=hemiSegs*2; for(int ri=0;ri<ringCount-1;ri++){int ra=topRing0+ri*segs,rb=ra+segs;for(int ti=0;ti<segs;ti++){int nt=(ti+1)%segs;fs.add(new int[]{ra+ti,ra+nt,rb+nt,rb+ti});}}
-        int botRing0=topRing0+(ringCount-1)*segs; for(int ti=0;ti<segs;ti++){int nt=(ti+1)%segs;fs.add(new int[]{botApex,botRing0+nt,botRing0+ti});}
+        int botRing0=topRing0+(ringCount-1)*segs; for(int ti=0;ti<segs;ti++){int nt=(ti+1)%segs;fs.add(new int[]{botApex,botRing0+ti,botRing0+nt});}
         return new MeshResult(vl.toArray(new Point3d[0]),fs.toArray(new int[0][]));
     }
 
@@ -547,8 +638,11 @@ public class ShapeTool extends AbstractVoxelTool {
         Point3d bc=new Point3d(0,-hh,0);rotatePoint(sd,bc);vl.add(new Point3d(cx+bc.x,cy+bc.y,cz+bc.z));
         int topS=vl.size(); if(topR>0.001){for(int i=0;i<segs;i++){double a=i*Math.PI*2/segs;Point3d v=new Point3d(Math.cos(a)*topR,hh,Math.sin(a)*topR);rotatePoint(sd,v);vl.add(new Point3d(cx+v.x,cy+v.y,cz+v.z));}}else topS=0;
         int botS=vl.size(); for(int i=0;i<segs;i++){double a=i*Math.PI*2/segs;Point3d v=new Point3d(Math.cos(a)*botR,-hh,Math.sin(a)*botR);rotatePoint(sd,v);vl.add(new Point3d(cx+v.x,cy+v.y,cz+v.z));}
-        if(topR>0.001){for(int i=0;i<segs;i++){int n=(i+1)%segs;fs.add(new int[]{0,topS+i,topS+n});}}else{for(int i=0;i<segs;i++){int n=(i+1)%segs;fs.add(new int[]{0,botS+i,botS+n});}}
-        for(int i=0;i<segs;i++){int n=(i+1)%segs;fs.add(new int[]{1,botS+n,botS+i});}
+        // 统一外法线绕序：有顶盖时侧面四边形已是向外，顶盖与底盖都需反向；
+        // 无顶盖时顶点侧三角形与底盖也需反向。此前有顶盖分支的顶盖/底盖与侧面
+        // 绕序不一致，会让按有向体积计算的质心/惯量（以及后续凸包法线）严重失真。
+        if(topR>0.001){for(int i=0;i<segs;i++){int n=(i+1)%segs;fs.add(new int[]{0,topS+n,topS+i});}}else{for(int i=0;i<segs;i++){int n=(i+1)%segs;fs.add(new int[]{0,botS+n,botS+i});}}
+        for(int i=0;i<segs;i++){int n=(i+1)%segs;fs.add(new int[]{1,botS+i,botS+n});}
         if(topR>0.001){for(int i=0;i<segs;i++){int n=(i+1)%segs;int t1=topS+i,t2=topS+n,b1=botS+i,b2=botS+n;fs.add(new int[]{t1,t2,b2,b1});}}
         return new MeshResult(vl.toArray(new Point3d[0]),fs.toArray(new int[0][]));
     }
@@ -586,10 +680,729 @@ public class ShapeTool extends AbstractVoxelTool {
         return out.toArray(new int[0][]);
     }
 
+    // ==================================================================
+    // 刚体物理：控制页、场景构建与生命周期
+    // ==================================================================
+
+    /** 退出物理控制页并结束物理预览；不修改形状列表与世界。 */
+    private void closePhysics() {
+        physicsScene = null;
+        physicsError = null;
+        physicsNotice = null;
+        physicsPageOpen = false;
+    }
+
+    private void applyPhysicsTuning() {
+        if (physicsScene != null) {
+            physicsScene.updateTuning(physicsAcceleration, physicsLinearDamping,
+                physicsAngularDamping, physicsWorldFriction, physicsWorldRestitution);
+        }
+    }
+
+    private void startPhysics() {
+        physicsError = null;
+        physicsNotice = null;
+        PhysicsScene created = buildPhysicsScene();
+        if (created != null) physicsScene = created;
+    }
+
+    /** 用当前 ShapeData 与全局设置重新生成场景；保留之前的暂停状态。 */
+    private void rebuildPhysicsScene() {
+        // 仅保留用户手动暂停；原生错误导致的冻结不应让重置后的新场景仍停在暂停态。
+        boolean wasPaused = physicsScene != null && physicsScene.isPaused()
+            && physicsScene.getLastError() == null;
+        PhysicsScene created = buildPhysicsScene();
+        if (created == null) {
+            physicsScene = null;
+            return;
+        }
+        if (wasPaused) created.setPaused(true);
+        physicsScene = created;
+        physicsNotice = null;
+    }
+
+    private void stopPhysicsScene() {
+        physicsScene = null;
+        physicsError = null;
+        physicsNotice = null;
+    }
+
+    private PhysicsScene buildPhysicsScene() {
+        physicsError = null;
+        if (shapes.isEmpty()) {
+            physicsError = I18n.get("tool.shape.physics.error.start");
+            return null;
+        }
+        if (!PhysicsBinding.isAvailable()) {
+            physicsError = I18n.get("tool.shape.physics.error.native");
+            return null;
+        }
+        List<RigidBodySpec> specs = new ArrayList<>(shapes.size());
+        for (int i = 0; i < shapes.size(); i++) {
+            RigidBodySpec spec = buildRigidBodySpec(i, shapes.get(i));
+            if (spec == null) {
+                physicsError = I18n.get("tool.shape.physics.error.start");
+                return null;
+            }
+            specs.add(spec);
+        }
+        try {
+            return new PhysicsScene(specs, physicsAcceleration, physicsLinearDamping,
+                physicsAngularDamping, physicsWorldFriction, physicsWorldRestitution);
+        } catch (RuntimeException e) {
+            physicsError = I18n.get("tool.shape.physics.error.runtime",
+                e.getMessage() != null ? e.getMessage() : e.toString());
+            return null;
+        }
+    }
+
+    /**
+     * 把一个 ShapeData 转换成刚体定义。
+     *
+     * <p>形状工具预览的顶点是 {@code V = S_world · R · p}：先应用欧拉旋转 R，
+     * 再在**世界轴**上做非均匀拉伸 S_world。刚体则按 {@code pos + R · (W - c)} 渲染，
+     * 因此这里直接生成预览网格 V，再把每个顶点反向旋转到刚体局部系
+     * {@code W = Rᵀ · V}，取 W 的 AABB 中心 c 与半尺寸 h。这样质量中心位置
+     * {@code pos = gizmo + R·c}、局部线框 {@code W - c}、局部碰撞体三者一致，
+     * 即使 splitAxes 非均匀拉伸且带旋转，开始模拟的第一帧也与形状预览完全重合。
+     * 碰撞体按以下规则选择：非空心球（均匀拉伸）→解析球体；非空心盒（刚体变换后仍是盒）
+     * →OBB；其余带真实棱/尖点的凸实心形状（八面体、二十面体、圆柱、圆锥、棱锥、
+     * 超球/超柱、非解析盒）→局部凸包（QuickHull3D）；平滑曲面（球、胶囊）、
+     * 空心壳与凹形（圆环/圆管）→局部网格体素化并贪心合并为多个局部 OBB（带尖角球护块）。
+     */
+    private RigidBodySpec buildRigidBodySpec(int index, ShapeData sd) {
+        MeshResult outer = computeSingleShape(sd, Vec3.ZERO);
+        if (outer == null || outer.vertices == null || outer.vertices.length == 0
+            || outer.faces == null || outer.faces.length == 0) {
+            return null;
+        }
+
+        float[] orientation = PhysicsMath.quatFromShapeEuler(sd.pitch, sd.yaw, sd.roll);
+        float[] inverseOrientation = PhysicsMath.conjugate(orientation);
+        // outer.vertices 已是“先旋转、再按世界轴拉伸”的预览局部网格 V。
+        // 逆旋转得到刚体局部系中的 W，后续所有 AABB / 质心 / 线框都在该局部系计算。
+        List<Point3d> physicsLocal = new ArrayList<>(outer.vertices.length);
+        double minX = Double.POSITIVE_INFINITY, minY = Double.POSITIVE_INFINITY, minZ = Double.POSITIVE_INFINITY;
+        double maxX = Double.NEGATIVE_INFINITY, maxY = Double.NEGATIVE_INFINITY, maxZ = Double.NEGATIVE_INFINITY;
+        for (Point3d v : outer.vertices) {
+            if (!Double.isFinite(v.x) || !Double.isFinite(v.y) || !Double.isFinite(v.z)) return null;
+            double[] w = PhysicsMath.rotateVector(inverseOrientation, v.x, v.y, v.z);
+            Point3d local = new Point3d(w[0], w[1], w[2]);
+            physicsLocal.add(local);
+            minX = Math.min(minX, local.x); minY = Math.min(minY, local.y); minZ = Math.min(minZ, local.z);
+            maxX = Math.max(maxX, local.x); maxY = Math.max(maxY, local.y); maxZ = Math.max(maxZ, local.z);
+        }
+        double cx = (minX + maxX) * 0.5;
+        double cy = (minY + maxY) * 0.5;
+        double cz = (minZ + maxZ) * 0.5;
+        double hx = (maxX - minX) * 0.5;
+        double hy = (maxY - minY) * 0.5;
+        double hz = (maxZ - minZ) * 0.5;
+        if (!(hx > 1.0e-4) || !(hy > 1.0e-4) || !(hz > 1.0e-4)) return null;
+
+        List<Point3d> centered = new ArrayList<>(outer.vertices.length);
+        List<int[]> faces = new ArrayList<>(outer.faces.length);
+        for (Point3d v : physicsLocal) centered.add(new Point3d(v.x - cx, v.y - cy, v.z - cz));
+        for (int[] f : outer.faces) faces.add(f);
+        if (sd.hollow) {
+            MeshResult inner = computeHollowInner(outer, 0.0f, 0.0f, 0.0f, sd.hollowThickness);
+            if (inner != null) {
+                int innerBase = centered.size();
+                for (Point3d v : inner.vertices) {
+                    double[] w = PhysicsMath.rotateVector(inverseOrientation, v.x, v.y, v.z);
+                    centered.add(new Point3d(w[0] - cx, w[1] - cy, w[2] - cz));
+                }
+                for (int[] f : inner.faces) {
+                    int[] shifted = new int[f.length];
+                    // 与 computeMesh/voxelization 的面朝向保持一致：内壳反向。
+                    for (int j = 0; j < f.length; j++) shifted[j] = f[f.length - 1 - j] + innerBase;
+                    faces.add(shifted);
+                }
+            }
+        }
+        boolean uniformStretch = approxEqual(sd.stretchX, sd.stretchY)
+            && approxEqual(sd.stretchY, sd.stretchZ);
+        boolean noRotation = Math.abs(sd.pitch) < 1.0e-4f
+            && Math.abs(sd.yaw) < 1.0e-4f && Math.abs(sd.roll) < 1.0e-4f;
+        boolean analyticSphere = !sd.hollow && sd.shapeMode == 0 && uniformStretch;
+        boolean analyticObb = !sd.hollow && sd.shapeMode == 1 && (uniformStretch || noRotation);
+
+        // 用完整可视网格（含反向内壳）求真实体积质心，并把它作为刚体局部原点。
+        // 此前用 AABB 中心当作质心：圆锥/棱锥的真实质心偏移可达 1.5 m，会改变重力
+        // 作用线、接触力矩与惯量参考点。解析球/盒关于 AABB 中心对称，且其碰撞体
+        // 定义在 AABB 中心上，保持原点不偏移；其余形状交给质量属性结果。
+        MassProperties props = MassProperties.compute(
+            centered.toArray(new Point3d[0]), faces.toArray(new int[0][]));
+        double gx = 0.0, gy = 0.0, gz = 0.0;
+        if (props.valid && !analyticSphere && !analyticObb) {
+            gx = props.centroidX;
+            gy = props.centroidY;
+            gz = props.centroidZ;
+        }
+        if (gx != 0.0 || gy != 0.0 || gz != 0.0) {
+            for (Point3d v : centered) {
+                v.x -= gx;
+                v.y -= gy;
+                v.z -= gz;
+            }
+        }
+
+        int[][] localFaces = faces.toArray(new int[0][]);
+        Set<Long> edges = extractAllEdges(localFaces);
+        if (edges == null || edges.isEmpty()) return null;
+
+        double[] rotatedCenter = PhysicsMath.rotateVector(orientation, cx + gx, cy + gy, cz + gz);
+        Vec3 gizmoCenter = getGizmoCenter(index);
+        float[] position = {
+            (float) (gizmoCenter.x + rotatedCenter[0]),
+            (float) (gizmoCenter.y + rotatedCenter[1]),
+            (float) (gizmoCenter.z + rotatedCenter[2])
+        };
+        float[] halfExtents = {(float) hx, (float) hy, (float) hz};
+        float[] linearVelocity = {sd.initialVelX, sd.initialVelY, sd.initialVelZ};
+        float[] angularVelocity = {sd.initialAngVelX, sd.initialAngVelY, sd.initialAngVelZ};
+
+        int colliderType = RigidBodySpec.COLLIDER_OBB;
+        float[] collisionParts = new float[0];
+        if (analyticSphere) {
+            colliderType = RigidBodySpec.COLLIDER_SPHERE;
+        } else if (analyticObb) {
+            colliderType = RigidBodySpec.COLLIDER_OBB;
+        } else {
+            // 凸实心形状：用真实凸包作为窄相位碰撞体（Blender/Houdini 等对动态刚体的
+            // 标准做法），精确表示面/棱/尖点，不产生体素整格在尖端、棱旁造成的宽平底
+            // 支撑或尖端空洞。凹形（圆环/圆管）与空心壳仍回退到体素复合体。
+            if (!sd.hollow && isConvexHullShape(sd)) {
+                collisionParts = buildConvexHullPart(sd, inverseOrientation, cx, cy, cz, gx, gy, gz);
+            }
+            if (collisionParts.length == 0) {
+                collisionParts = buildCollisionParts(sd, inverseOrientation, cx, cy, cz,
+                    (float) hx, (float) hy, (float) hz, gx, gy, gz);
+            }
+            if (collisionParts.length > 0) {
+                colliderType = RigidBodySpec.COLLIDER_COMPOUND;
+            } else {
+                colliderType = RigidBodySpec.COLLIDER_OBB;
+            }
+        }
+        if (!analyticSphere && !analyticObb) {
+            // 刚体原点移到真实质心后，局部 AABB 一般不再关于原点对称；宽相/世界查询
+            // 使用关于质心对称的保守半尺寸，精确碰撞仍由复合部件处理。
+            halfExtents = conservativeHalfExtents(centered, collisionParts);
+        }
+        if (colliderType == RigidBodySpec.COLLIDER_SPHERE) {
+            // 三角化球体的 AABB 在轴向上可能略小于真实半径（分段未正好落在赤道），
+            // 解析球碰撞体应使用真实半径，并让宽相包围盒三轴都等于该半径。
+            float sphereRadius = Math.max(sd.radius, 0.5f) * sd.stretchX;
+            halfExtents[0] = sphereRadius;
+            halfExtents[1] = sphereRadius;
+            halfExtents[2] = sphereRadius;
+        }
+        // 理想对称摆放（尖顶朝下、正二十面体以棱着地等）处于不稳定平衡，确定性求解器在
+        // 零扰动下会停在平衡点；真实物体总有微小的摆放不水平。只有“初始接触是退化的
+        // 点/棱、且质心投影正好落在接触凸包内”的对称平衡才需要扰动：此时对静止放置
+        // （初始线/角速度全 0）的动态刚体施加恰好 1° 的确定性初始倾角，并抬升使最低可视点
+        // 高度不变（不穿地、不注入能量）。平底稳定支撑（底面朝下的锥/棱锥/柱、顶面平放的
+        // 截锥等）与已经倾斜的不稳定姿态（重力已会产生力矩）都不加倾角，保持输入姿态，
+        // 避免稳定物体无意义地摇摆数十秒。有初始速度（抛掷）的刚体不施加该扰动。
+        if (!sd.physicsFixed
+            && sd.initialVelX == 0f && sd.initialVelY == 0f && sd.initialVelZ == 0f
+            && sd.initialAngVelX == 0f && sd.initialAngVelY == 0f && sd.initialAngVelZ == 0f
+            && initialSupportIsDegenerateEquilibrium(orientation, centered)) {
+            applyPlacementTilt(position, orientation, centered);
+        }
+        return new RigidBodySpec(position, orientation, halfExtents, linearVelocity, angularVelocity,
+            sd.mass, sd.restitution, sd.friction,
+            centered.toArray(new Point3d[0]), localFaces, edges,
+            PHYSICS_COLORS[index % PHYSICS_COLORS.length],
+            colliderType, collisionParts, sd.physicsFixed);
+    }
+
+    private static boolean approxEqual(float a, float b) {
+        return Math.abs(a - b) <= 1.0e-4f * Math.max(1.0f, Math.max(Math.abs(a), Math.abs(b)));
+    }
+
+    /**
+     * 给静止放置的刚体施加恰好 1° 的确定性初始倾角（绕水平单位轴 (1,0,0.6)/|(1,0,0.6)|，
+     * PhysicsMath.axisAngle 要求单位轴），并沿 Y 平移使最低可视点保持原世界高度。
+     * 只改变初始姿态（相当于微小的摆放误差），不注入角速度。
+     */
+    private static void applyPlacementTilt(float[] position, float[] orientation,
+                                           List<Point3d> localVertices) {
+        final float invLen = 1.0f / 1.16619038f; // |(1,0,0.6)| = sqrt(1.36)
+        float[] tilt = PhysicsMath.axisAngle(1.0f * invLen, 0.0f, 0.6f * invLen, Math.toRadians(1.0));
+        float[] tilted = PhysicsMath.normalize(PhysicsMath.multiply(tilt, orientation));
+        double[] before = PhysicsMath.rotationMatrix(orientation);
+        double[] after = PhysicsMath.rotationMatrix(tilted);
+        double minBefore = Double.POSITIVE_INFINITY, minAfter = Double.POSITIVE_INFINITY;
+        for (Point3d p : localVertices) {
+            minBefore = Math.min(minBefore, before[3] * p.x + before[4] * p.y + before[5] * p.z);
+            minAfter = Math.min(minAfter, after[3] * p.x + after[4] * p.y + after[5] * p.z);
+        }
+        position[1] += (float) (minBefore - minAfter);
+        System.arraycopy(tilted, 0, orientation, 0, 4);
+    }
+
+    /**
+     * 判断初始姿态是否为“退化接触（单点或共线棱）且质心投影就在接触凸包内”的对称平衡。
+     *
+     * <p>做法：把局部可视顶点按当前朝向旋转，取世界最低的一层顶点（容差 1e-4×高度），
+     * 投影到水平面求二维凸包与面积。面积大于阈值 → 面/多边形支撑，属真实稳定姿态，返回
+     * false；面积≈0 时若质心水平投影（水平面原点）在接触点/线段内（容差 2e-4 m），才是
+     * 需要打破的理想对称平衡。若原点不在接触凸包内，说明输入本身就是倾斜的不稳定姿态，
+     * 重力已经会产生力矩，不需要额外扰动。
+     */
+    private static boolean initialSupportIsDegenerateEquilibrium(float[] orientation,
+                                                                List<Point3d> localVertices) {
+        if (localVertices.isEmpty()) return false;
+        double[] m = PhysicsMath.rotationMatrix(orientation);
+        int n = localVertices.size();
+        double[] ys = new double[n];
+        double minY = Double.POSITIVE_INFINITY, maxY = Double.NEGATIVE_INFINITY;
+        for (int i = 0; i < n; i++) {
+            Point3d p = localVertices.get(i);
+            ys[i] = m[3] * p.x + m[4] * p.y + m[5] * p.z;
+            minY = Math.min(minY, ys[i]);
+            maxY = Math.max(maxY, ys[i]);
+        }
+        double extent = Math.max(1.0, maxY - minY);
+        double heightTol = 1.0e-4 * extent;
+        List<double[]> contacts = new ArrayList<>();
+        for (int i = 0; i < n; i++) {
+            if (ys[i] > minY + heightTol) continue;
+            Point3d p = localVertices.get(i);
+            contacts.add(new double[]{
+                m[0] * p.x + m[1] * p.y + m[2] * p.z,
+                m[6] * p.x + m[7] * p.y + m[8] * p.z
+            });
+        }
+        if (contacts.isEmpty()) return false;
+        double[][] hull = convexHull2d(contacts);
+        double area = Math.abs(polygonArea2d(hull));
+        double areaEps = 1.0e-8 * extent * extent;
+        if (area > areaEps) {
+            return false; // 面支撑：稳定（底面/顶面平放）
+        }
+        final double tol = 2.0e-4;
+        if (hull.length == 1) {
+            return Math.hypot(hull[0][0], hull[0][1]) <= tol;
+        }
+        // 共线点集（点/棱）：以最远的两个端点为线段，检查原点到线段的距离。
+        int a = 0, b = 1;
+        double best = -1.0;
+        for (int i = 0; i < hull.length; i++) {
+            for (int j = i + 1; j < hull.length; j++) {
+                double dx = hull[i][0] - hull[j][0];
+                double dz = hull[i][1] - hull[j][1];
+                double d2 = dx * dx + dz * dz;
+                if (d2 > best) {
+                    best = d2;
+                    a = i;
+                    b = j;
+                }
+            }
+        }
+        return distanceToSegment2d(0.0, 0.0, hull[a], hull[b]) <= tol;
+    }
+
+    private static double[][] convexHull2d(List<double[]> points) {
+        List<double[]> pts = new ArrayList<>(points);
+        pts.sort((p, q) -> {
+            int c = Double.compare(p[0], q[0]);
+            return c != 0 ? c : Double.compare(p[1], q[1]);
+        });
+        List<double[]> unique = new ArrayList<>();
+        for (double[] p : pts) {
+            if (!unique.isEmpty()) {
+                double[] last = unique.get(unique.size() - 1);
+                double dx = p[0] - last[0], dz = p[1] - last[1];
+                if (dx * dx + dz * dz <= 1.0e-16) continue;
+            }
+            unique.add(p);
+        }
+        if (unique.size() <= 2) return unique.toArray(new double[0][]);
+        List<double[]> lower = new ArrayList<>();
+        for (double[] p : unique) {
+            while (lower.size() >= 2
+                && cross2d(lower.get(lower.size() - 2), lower.get(lower.size() - 1), p) <= 0.0) {
+                lower.remove(lower.size() - 1);
+            }
+            lower.add(p);
+        }
+        List<double[]> upper = new ArrayList<>();
+        for (int i = unique.size() - 1; i >= 0; i--) {
+            double[] p = unique.get(i);
+            while (upper.size() >= 2
+                && cross2d(upper.get(upper.size() - 2), upper.get(upper.size() - 1), p) <= 0.0) {
+                upper.remove(upper.size() - 1);
+            }
+            upper.add(p);
+        }
+        lower.remove(lower.size() - 1);
+        upper.remove(upper.size() - 1);
+        lower.addAll(upper);
+        return lower.toArray(new double[0][]);
+    }
+
+    private static double cross2d(double[] o, double[] a, double[] b) {
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+    }
+
+    private static double polygonArea2d(double[][] poly) {
+        if (poly.length < 3) return 0.0;
+        double twice = 0.0;
+        for (int i = 0; i < poly.length; i++) {
+            double[] a = poly[i];
+            double[] b = poly[(i + 1) % poly.length];
+            twice += a[0] * b[1] - b[0] * a[1];
+        }
+        return 0.5 * twice;
+    }
+
+    private static double distanceToSegment2d(double px, double pz, double[] a, double[] b) {
+        double dx = b[0] - a[0], dz = b[1] - a[1];
+        double len2 = dx * dx + dz * dz;
+        double t = len2 <= 1.0e-18 ? 0.0
+            : Math.max(0.0, Math.min(1.0, ((px - a[0]) * dx + (pz - a[1]) * dz) / len2));
+        double qx = a[0] + t * dx, qz = a[1] + t * dz;
+        return Math.hypot(px - qx, pz - qz);
+    }
+
+    /**
+     * 非空心时使用凸包窄相位的形状：八面体、圆柱、超球、超柱、棱锥、二十面体、圆锥、
+     * 以及非解析的盒。球/胶囊是平滑曲面：球用解析球（均匀拉伸），其余仍用体素复合体，
+     * 因为高分段凸包的边-边 SAT 代价过高而平滑形状不存在尖点假支撑问题；圆环/圆管是凹形。
+     */
+    private static boolean isConvexHullShape(ShapeData sd) {
+        int shapeMode = sd.shapeMode;
+        if (shapeMode == 4 || shapeMode == 5) {
+            // 超球/超柱的顶点满足 |x|^(2/e)+|y|^(2/e)+|z|^(2/e)=1：e≤2 时指数 2/e≥1 为凸体，
+            // e>2 时截面内凹（星形），凸包会填平凹处，必须回退体素复合体。
+            if (sd.exponent > 2.0f + 1.0e-4f) return false;
+        }
+        return shapeMode == 1 || shapeMode == 2 || shapeMode == 3 || shapeMode == 4
+            || shapeMode == 5 || shapeMode == 8 || shapeMode == 9 || shapeMode == 11;
+    }
+
+    /**
+     * 为凸实心形状生成一个凸包碰撞部件。碰撞体网格沿用体素化时的降采样上限
+     * （分段≤24、边数≤16），避免分段滑到 128 时凸包顶点/边数爆炸；局部坐标与线框
+     * 一致：先逆旋转到刚体局部系，再减去 AABB 中心与真实质心偏移。
+     */
+    private float[] buildConvexHullPart(ShapeData sd, float[] inverseOrientation,
+                                        double cx, double cy, double cz,
+                                        double gx, double gy, double gz) {
+        ShapeData coarse = sd.copy();
+        coarse.segments = Math.min(coarse.segments, 24);
+        coarse.sides = Math.min(coarse.sides, 16);
+        coarse.ringSegs = Math.min(coarse.ringSegs, 32);
+        coarse.ringTubeSegs = Math.min(coarse.ringTubeSegs, 12);
+        MeshResult outer = computeSingleShape(coarse, Vec3.ZERO);
+        if (outer == null || outer.vertices == null || outer.vertices.length == 0) {
+            return new float[0];
+        }
+        List<Point3d> local = new ArrayList<>(outer.vertices.length);
+        for (Point3d v : outer.vertices) {
+            if (!Double.isFinite(v.x) || !Double.isFinite(v.y) || !Double.isFinite(v.z)) {
+                return new float[0];
+            }
+            double[] w = PhysicsMath.rotateVector(inverseOrientation, v.x, v.y, v.z);
+            local.add(new Point3d(w[0] - cx - gx, w[1] - cy - gy, w[2] - cz - gz));
+        }
+        return ColliderParts.hullPart(local.toArray(new Point3d[0]));
+    }
+
+    /**
+     * 为复合碰撞体生成体素化局部盒。用降采样的同形网格（封顶分段数）减少三角形数量；
+     * 顶点仍先按原旋转/世界轴拉伸生成预览网格，再逆旋转/居中到刚体局部系。
+     */
+    private float[] buildCollisionParts(ShapeData sd, float[] inverseOrientation,
+                                        double cx, double cy, double cz,
+                                        float hx, float hy, float hz,
+                                        double gx, double gy, double gz) {
+        ShapeData coarse = sd.copy();
+        coarse.segments = Math.min(coarse.segments, 24);
+        coarse.sides = Math.min(coarse.sides, 16);
+        coarse.ringSegs = Math.min(coarse.ringSegs, 32);
+        coarse.ringTubeSegs = Math.min(coarse.ringTubeSegs, 12);
+        MeshResult outer = computeSingleShape(coarse, Vec3.ZERO);
+        if (outer == null || outer.vertices == null || outer.faces == null
+            || outer.vertices.length == 0 || outer.faces.length == 0) {
+            return new float[0];
+        }
+        List<Point3d> verts = new ArrayList<>(outer.vertices.length);
+        List<int[]> faces = new ArrayList<>(outer.faces.length);
+        for (Point3d v : outer.vertices) {
+            double[] w = PhysicsMath.rotateVector(inverseOrientation, v.x, v.y, v.z);
+            verts.add(new Point3d(w[0] - cx, w[1] - cy, w[2] - cz));
+        }
+        for (int[] f : outer.faces) faces.add(f);
+        if (coarse.hollow) {
+            MeshResult inner = computeHollowInner(outer, 0.0f, 0.0f, 0.0f, coarse.hollowThickness);
+            if (inner != null) {
+                int innerBase = verts.size();
+                for (Point3d v : inner.vertices) {
+                    double[] w = PhysicsMath.rotateVector(inverseOrientation, v.x, v.y, v.z);
+                    verts.add(new Point3d(w[0] - cx, w[1] - cy, w[2] - cz));
+                }
+                for (int[] f : inner.faces) {
+                    int[] shifted = new int[f.length];
+                    for (int j = 0; j < f.length; j++) shifted[j] = f[f.length - 1 - j] + innerBase;
+                    faces.add(shifted);
+                }
+            }
+        }
+        int resolution = sd.hollow
+            ? CollisionVoxelizer.HOLLOW_RESOLUTION : CollisionVoxelizer.DEFAULT_RESOLUTION;
+        float[] parts = CollisionVoxelizer.voxelize(
+            verts.toArray(new Point3d[0]), faces.toArray(new int[0][]),
+            hx, hy, hz, resolution);
+        // 体素化以 AABB 中心为原点；把部件中心搬回以真实质心为原点的刚体局部系。
+        if (gx != 0.0 || gy != 0.0 || gz != 0.0) {
+            for (int i = 0; i < parts.length; i += PhysicsBinding.COLLIDER_PART_STRIDE) {
+                parts[i] -= (float) gx;
+                parts[i + 1] -= (float) gy;
+                parts[i + 2] -= (float) gz;
+            }
+        }
+        return parts;
+    }
+
+    /** 以刚体原点为中心、覆盖全部局部可视顶点/碰撞部件的保守对称半尺寸。 */
+    private static float[] conservativeHalfExtents(List<Point3d> vertices, float[] parts) {
+        double ex = 0.0, ey = 0.0, ez = 0.0;
+        for (Point3d v : vertices) {
+            ex = Math.max(ex, Math.abs(v.x));
+            ey = Math.max(ey, Math.abs(v.y));
+            ez = Math.max(ez, Math.abs(v.z));
+        }
+        for (int i = 0; i + 5 < parts.length; ) {
+            int kind = Math.round(parts[i + 6]);
+            if (kind == ColliderParts.KIND_HULL) {
+                // 凸包顶点来自可视网格（或其降采样），已包含在顶点极值统计中。
+                i += ColliderParts.recordLength(parts, i);
+                continue;
+            }
+            ex = Math.max(ex, Math.abs(parts[i]) + parts[i + 3]);
+            ey = Math.max(ey, Math.abs(parts[i + 1]) + parts[i + 4]);
+            ez = Math.max(ez, Math.abs(parts[i + 2]) + parts[i + 5]);
+            i += PhysicsBinding.COLLIDER_PART_STRIDE;
+        }
+        return new float[]{(float) ex, (float) ey, (float) ez};
+    }
+
+    /**
+     * 把当前物理姿态下的所有完整形状网格按现有调色板体素化并写入世界。
+     * 写入走 VoxelizationHelper/Axiom 世界历史（可撤销），不把物理预览中的中间状态写回 ShapeData。
+     * 成功后结束模拟并关闭物理页；附加撤销操作会在撤销世界修改时恢复形状/控制点。
+     */
+    private void voxelizePhysicsPose() {
+        if (physicsScene == null) return;
+        try {
+            List<Point3d> vertices = new ArrayList<>();
+            List<int[]> faces = new ArrayList<>();
+            for (int i = 0; i < physicsScene.getBodyCount(); i++) {
+                RigidBodySpec spec = physicsScene.getSpec(i);
+                Point3d[] world = physicsScene.transformedVertices(i, 1.0f);
+                int baseIndex = vertices.size();
+                vertices.addAll(Arrays.asList(world));
+                for (int[] f : spec.localFaces) {
+                    int[] shifted = new int[f.length];
+                    for (int j = 0; j < f.length; j++) shifted[j] = f[j] + baseIndex;
+                    faces.add(shifted);
+                }
+            }
+            int[][] triFaces = triangulate(faces.toArray(new int[0][]));
+            ShapeToolUndoOp undoOp = new ShapeToolUndoOp();
+            VoxelizationHelper.BlockResolver resolver = (x, y, z, ty, fill) -> palette.resolve(ty);
+            int[] result = VoxelizationHelper.executeVoxel(
+                vertices.toArray(new Point3d[0]), triFaces, false,
+                variants, debug, resolver, undoOp);
+            if (result == null) {
+                physicsError = I18n.get("tool.shape.physics.error.runtime",
+                    I18n.get("tool.shape.physics.error.voxelize"));
+                return;
+            }
+            // 成功烘焙：结束物理模拟并关闭物理页；世界方块已由历史系统记录，可撤销。
+            physicsScene = null;
+            physicsPageOpen = false;
+            physicsError = null;
+            physicsNotice = null;
+            if (keepOnExecute) {
+                dropGizmoHistory();
+            } else {
+                clearGizmosAndHistory();
+                shapes.clear();
+                selectedIndex = -1;
+            }
+        } catch (RuntimeException e) {
+            physicsError = I18n.get("tool.shape.physics.error.runtime",
+                e.getMessage() != null ? e.getMessage() : e.toString());
+        }
+    }
+
+    private void displayPhysicsPage() {
+        int n = shapes.size();
+        ImGuiSafe.text(I18n.get("tool.shape.physics.title"));
+        ImGuiSafe.textWrapped(I18n.get("tool.shape.physics.proxy_hint"));
+        if (n == 0) {
+            ImGui.separator();
+            ImGuiSafe.textWrapped(I18n.get("tool.shape.physics.no_shapes"));
+            return;
+        }
+        if (selectedIndex < 0 || selectedIndex >= n) selectedIndex = 0;
+
+        // 操作区置顶：开始/暂停/重置/结束与状态无需滚动到面板底部才能看到。
+        if (physicsError != null) {
+            ImGuiSafe.textWrapped(physicsError);
+        }
+        if (physicsNotice != null) {
+            ImGuiSafe.textWrapped(physicsNotice);
+        }
+        if (physicsScene == null) {
+            if (ImGui.button(I18n.get("tool.shape.physics.start") + "##phys_start")) startPhysics();
+        } else {
+            boolean failed = physicsScene.getLastError() != null;
+            String state = I18n.get(failed || physicsScene.isPaused()
+                ? "tool.shape.physics.status.paused" : "tool.shape.physics.status.running");
+            ImGuiSafe.text(I18n.get("tool.shape.physics.status",
+                state, physicsScene.getBodyCount(), physicsScene.countSleeping(), physicsScene.countStatic()));
+            if (failed) {
+                ImGuiSafe.textWrapped(I18n.get("tool.shape.physics.error.runtime", physicsScene.getLastError()));
+            }
+            if (!failed) {
+                String pauseLabel = I18n.get(physicsScene.isPaused()
+                    ? "tool.shape.physics.resume" : "tool.shape.physics.pause") + "##phys_pause";
+                if (ImGui.button(pauseLabel)) physicsScene.setPaused(!physicsScene.isPaused());
+                ImGui.sameLine();
+            }
+            if (ImGui.button(I18n.get("tool.shape.physics.reset") + "##phys_reset")) rebuildPhysicsScene();
+            ImGui.sameLine();
+            if (ImGui.button(I18n.get("tool.shape.physics.stop") + "##phys_stop")) stopPhysicsScene();
+            if (!failed) {
+                if (ImGui.button(I18n.get("tool.shape.physics.freeze") + "##phys_freeze")) {
+                    physicsScene.freezeAll();
+                    physicsNotice = I18n.get("tool.shape.physics.notice.frozen", physicsScene.countStatic());
+                }
+                ImGui.sameLine();
+                if (ImGui.button(I18n.get("tool.shape.physics.unfreeze") + "##phys_unfreeze")) {
+                    physicsScene.unfreezeAll();
+                    physicsNotice = I18n.get("tool.shape.physics.notice.unfrozen");
+                }
+                ImGui.sameLine();
+                if (ImGui.button(I18n.get("tool.shape.physics.voxelize_pose") + "##phys_voxelize")) {
+                    voxelizePhysicsPose();
+                    // 成功后本方法会结束模拟、关闭控制页并清空形状；必须立即返回，
+                    // 否则同一帧接下来还会用旧的 n/selectedIndex 读取已清空的 shapes。
+                    if (!physicsPageOpen) return;
+                }
+            }
+        }
+
+        ImGui.separator();
+        ImGuiSafe.text(I18n.get("tool.shape.physics.global"));
+        boolean tuningChanged = false;
+        float[] acc = {physicsAcceleration[0], physicsAcceleration[1], physicsAcceleration[2]};
+        if (ImGui.sliderFloat3(I18n.get("tool.shape.physics.acceleration") + "##phys_accel",
+                acc, -30.0f, 30.0f, "%.2f")) {
+            physicsAcceleration[0] = acc[0];
+            physicsAcceleration[1] = acc[1];
+            physicsAcceleration[2] = acc[2];
+            tuningChanged = true;
+        }
+        float[] ld = {physicsLinearDamping};
+        if (ImGui.sliderFloat(I18n.get("tool.shape.physics.linear_damping") + "##phys_linear_damping",
+                ld, 0.0f, 2.0f, "%.2f")) {
+            physicsLinearDamping = ld[0];
+            tuningChanged = true;
+        }
+        float[] ad = {physicsAngularDamping};
+        if (ImGui.sliderFloat(I18n.get("tool.shape.physics.angular_damping") + "##phys_angular_damping",
+                ad, 0.0f, 2.0f, "%.2f")) {
+            physicsAngularDamping = ad[0];
+            tuningChanged = true;
+        }
+        float[] wf = {physicsWorldFriction};
+        if (ImGui.sliderFloat(I18n.get("tool.shape.physics.world_friction") + "##phys_world_friction",
+                wf, 0.0f, 1.0f, "%.2f")) {
+            physicsWorldFriction = wf[0];
+            tuningChanged = true;
+        }
+        float[] wr = {physicsWorldRestitution};
+        if (ImGui.sliderFloat(I18n.get("tool.shape.physics.world_restitution") + "##phys_world_restitution",
+                wr, 0.0f, 1.0f, "%.2f")) {
+            physicsWorldRestitution = wr[0];
+            tuningChanged = true;
+        }
+        if (tuningChanged) applyPhysicsTuning();
+
+        ImGui.separator();
+        ImGuiSafe.text(I18n.get("tool.shape.physics.body"));
+        if (n > 1) {
+            String prev = "#" + (selectedIndex + 1) + " - " + I18n.get(SHAPE_NAMES[shapes.get(selectedIndex).shapeMode]);
+            if (ImGui.beginCombo("##physicsBodySelect", prev)) {
+                for (int i = 0; i < n; i++) {
+                    if (ImGui.selectable("#" + (i + 1) + " - " + I18n.get(SHAPE_NAMES[shapes.get(i).shapeMode]), i == selectedIndex)) {
+                        selectedIndex = i;
+                    }
+                }
+                ImGui.endCombo();
+            }
+        } else {
+            ImGuiSafe.text("#1 - " + I18n.get(SHAPE_NAMES[shapes.get(selectedIndex).shapeMode]));
+        }
+        ShapeData sd = shapes.get(selectedIndex);
+        if (physicsScene != null) {
+            ImGuiSafe.textDisabled(I18n.get("tool.shape.physics.body_params_hint"));
+        }
+        boolean fixed = sd.physicsFixed;
+        if (ImGui.checkbox(I18n.get("tool.shape.physics.fixed_body") + "##phys_fixed_body", fixed)) {
+            sd.physicsFixed = !fixed;
+        }
+        float[] mass = {sd.mass};
+        if (ImGui.sliderFloat(I18n.get("tool.shape.physics.mass") + "##phys_mass",
+                mass, 0.1f, 100.0f, "%.2f")) sd.mass = mass[0];
+        float[] restitution = {sd.restitution};
+        if (ImGui.sliderFloat(I18n.get("tool.shape.physics.restitution") + "##phys_restitution",
+                restitution, 0.0f, 1.0f, "%.2f")) sd.restitution = restitution[0];
+        float[] friction = {sd.friction};
+        if (ImGui.sliderFloat(I18n.get("tool.shape.physics.friction") + "##phys_friction",
+                friction, 0.0f, 1.0f, "%.2f")) sd.friction = friction[0];
+        float[] linVel = {sd.initialVelX, sd.initialVelY, sd.initialVelZ};
+        if (ImGui.sliderFloat3(I18n.get("tool.shape.physics.initial_velocity") + "##phys_initial_velocity",
+                linVel, -20.0f, 20.0f, "%.2f")) {
+            sd.initialVelX = linVel[0];
+            sd.initialVelY = linVel[1];
+            sd.initialVelZ = linVel[2];
+        }
+        float[] angVel = {sd.initialAngVelX, sd.initialAngVelY, sd.initialAngVelZ};
+        if (ImGui.sliderFloat3(I18n.get("tool.shape.physics.initial_angular_velocity") + "##phys_initial_angular_velocity",
+                angVel, -10.0f, 10.0f, "%.2f")) {
+            sd.initialAngVelX = angVel[0];
+            sd.initialAngVelY = angVel[1];
+            sd.initialAngVelZ = angVel[2];
+        }
+
+    }
+
     @Override
     public void displayImguiOptions() {
         int n = shapes.size();
         ImGui.separator();
+        if (ImGui.button(I18n.get(physicsPageOpen
+                ? "tool.shape.physics.back" : "tool.shape.physics.button") + "##phys_page")) {
+            if (physicsPageOpen) {
+                closePhysics();
+            } else {
+                physicsPageOpen = true;
+                physicsError = null;
+            }
+        }
+        ImGui.separator();
+        if (physicsPageOpen) {
+            displayPhysicsPage();
+            return;
+        }
         ImGuiSafe.text(I18n.get("tool.shape.placed_count", n));
         if (n == 0) {
             ImGuiSafe.textDisabled(I18n.get("tool.shape.hint_add"));
@@ -807,6 +1620,20 @@ public class ShapeTool extends AbstractVoxelTool {
 
     @Override
     public UserAction.ActionResult callAction(UserAction action, Object data) {
+        // 物理控制页打开时冻结形状编辑：不允许新增/移动 gizmo、删除形状或 ENTER 体素化。
+        // ESC 等未列出的动作仍交给 Axiom 处理，因此可以正常退出工具。
+        if (physicsPageOpen) {
+            switch (action) {
+                // 注意不要拦截 LEFT_MOUSE：Axiom 默认用左键拖动旋转相机，且 EditorUI 在
+                // UserAction.LEFT_MOUSE 返回 USED_STOP 时会跳过后续的相机旋转初始化。
+                // 右键仍拦截，避免物理页打开时误触"使用工具"添加形状；Ctrl+右键平移
+                // 走的是 PAN_CAMERA 分支，不经过这里的 RIGHT_MOUSE。
+                case RIGHT_MOUSE, ENTER, DELETE, UNDO, REDO -> {
+                    return UserAction.ActionResult.USED_STOP;
+                }
+                default -> { }
+            }
+        }
         switch(action){case LEFT_MOUSE->{if(gizmoList.leftClick())return UserAction.ActionResult.USED_STOP;}
         case RIGHT_MOUSE->{var hit=Tool.raycastBlock();if(hit!=null){gizmoList.addGizmo(Vec3.atCenterOf(hit.getBlockPos()));var sd=new ShapeData(selectedIndex>=0&&selectedIndex<shapes.size()?shapes.get(selectedIndex).shapeMode:0);shapes.add(sd);selectedIndex=shapes.size()-1;onGizmosChanged();}return UserAction.ActionResult.USED_STOP;}
         // UNDO/REDO/DELETE 全部走基类：真的改动了才消费事件，否则落到末尾的 NOT_HANDLED，
@@ -826,7 +1653,8 @@ public class ShapeTool extends AbstractVoxelTool {
         return UserAction.ActionResult.NOT_HANDLED;
     }
 
-    @Override public void reset() { onGizmosChanged(); }
+    @Override public void reset() { closePhysics(); onGizmosChanged(); }
+    @Override public void toolDeselected() { closePhysics(); }
 
     /**
      * 撤销世界修改时恢复形状的控制点与全部形状参数。
@@ -842,17 +1670,7 @@ public class ShapeTool extends AbstractVoxelTool {
             super();
             this.shapesSnap = new ArrayList<>();
             for (var s : shapes) {
-                ShapeData copy = new ShapeData(s.shapeMode);
-                copy.radius = s.radius; copy.height = s.height; copy.exponent = s.exponent;
-                copy.innerRadius = s.innerRadius; copy.capHeight = s.capHeight; copy.baseSize = s.baseSize;
-                copy.sides = s.sides; copy.segments = s.segments;
-                copy.ringMajorR = s.ringMajorR; copy.ringMinorR = s.ringMinorR;
-                copy.ringSegs = s.ringSegs; copy.ringTubeSegs = s.ringTubeSegs;
-                copy.coneTopR = s.coneTopR; copy.coneBottomR = s.coneBottomR;
-                copy.pitch = s.pitch; copy.yaw = s.yaw; copy.roll = s.roll;
-                copy.stretchX = s.stretchX; copy.stretchY = s.stretchY; copy.stretchZ = s.stretchZ;
-                copy.splitAxes = s.splitAxes; copy.hollow = s.hollow; copy.hollowThickness = s.hollowThickness;
-                this.shapesSnap.add(copy);
+                this.shapesSnap.add(s.copy());
             }
             this.selectedIdx = selectedIndex;
         }
