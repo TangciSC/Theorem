@@ -1,6 +1,5 @@
 package com.theorem.physics;
 
-import com.theorem.i18n.I18n;
 import net.minecraft.core.BlockPos;
 import net.minecraft.util.Mth;
 import net.minecraft.world.level.Level;
@@ -29,8 +28,8 @@ import java.util.Set;
  * 的整数倍（≥ 1/120 s）时，它同时覆盖连续位移 ½|a|T² 和半隐式积分多出的 ½|a|·dt·T。
  * 单次查询余量超过 {@link #MAX_SWEPT_MARGIN} 格时，{@link PhysicsScene} 会缩短单次查询
  * 覆盖的步数并逐步重查，避免静默截断造成漏块。
- * 单次查询的方块位置总量有上限（{@link #MAX_BLOCK_VISITS}），
- * 超过时抛出带本地化说明的异常并暂停模拟，避免巨大形状卡死客户端。
+ * 单次查询不设方块位置访问量上限：查询范围由刚体尺寸、扫掠余量与刚体数量决定。
+ * 超大形状/超多刚体会按实际范围完整扫描（可能耗时与内存较高，由形状/场景规模自行约束）。
  * 与物理预览“非破坏性”一致，这里只读世界，不写任何方块。
  */
 public final class PhysicsWorld {
@@ -41,8 +40,6 @@ public final class PhysicsWorld {
      * 超过上限时调用方（{@link PhysicsScene}）应缩短查询时间范围并分步重查。
      */
     public static final double MAX_SWEPT_MARGIN = 12.0;
-    /** 单次世界查询允许遍历的方块位置上限（按刚体包围盒体积累计，去重前）。 */
-    private static final int MAX_BLOCK_VISITS = 120_000;
 
     private PhysicsWorld() {}
 
@@ -89,7 +86,6 @@ public final class PhysicsWorld {
         HashSet<Long> visitedBlocks = new HashSet<>();
         BoxBuffer out = new BoxBuffer();
         BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
-        long plannedVisits = 0L;
 
         // 以本次查询时所有刚体的最大“线速度 + 转动扫掠速度”统一外扩（2 倍余量），
         // 并加入查询时长内恒加速度造成的位移。碰撞可能提高速度：PhysicsScene 在
@@ -124,12 +120,6 @@ public final class PhysicsWorld {
             if (maxY < minY) {
                 continue;
             }
-            long visits = (long) (maxX - minX + 1) * (long) (maxZ - minZ + 1) * (long) (maxY - minY + 1);
-            plannedVisits += visits;
-            if (plannedVisits > MAX_BLOCK_VISITS) {
-                throw new IllegalStateException(I18n.get("tool.shape.physics.error.query_limit", MAX_BLOCK_VISITS));
-            }
-
             for (int y = minY; y <= maxY; y++) {
                 for (int z = minZ; z <= maxZ; z++) {
                     for (int x = minX; x <= maxX; x++) {

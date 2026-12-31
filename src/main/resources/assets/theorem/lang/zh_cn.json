@@ -1836,7 +1836,6 @@
   "tool.shape.physics.error.native": "物理原生库不可用：请确认 ffm_bridge 包含 theorem_physics_step 导出并重新构建模组。",
   "tool.shape.physics.error.start": "无法生成物理刚体：请检查形状参数是否有效。",
   "tool.shape.physics.error.runtime": "物理模拟出错：%s",
-  "tool.shape.physics.error.query_limit": "物理碰撞查询范围过大（超过 %d 个方块位置）；请缩小形状或拉伸、减少同时模拟的刚体数量，或降低初速度。",
   "tool.shape.physics.freeze": "固定当前姿态",
   "tool.shape.physics.unfreeze": "解除固定",
   "tool.shape.physics.voxelize_pose": "体素化当前姿态",

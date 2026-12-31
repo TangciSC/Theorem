@@ -1836,7 +1836,6 @@
   "tool.shape.physics.error.native": "Native physics library is unavailable: ensure ffm_bridge exports theorem_physics_step and rebuild the mod.",
   "tool.shape.physics.error.start": "Could not create physics bodies: check the shape parameters.",
   "tool.shape.physics.error.runtime": "Physics simulation error: %s",
-  "tool.shape.physics.error.query_limit": "The physics collision query is too large (over %d block positions). Reduce shape size/stretch, the number of simultaneously simulated bodies, or the initial velocities.",
   "tool.shape.physics.freeze": "Freeze current pose",
   "tool.shape.physics.unfreeze": "Unfreeze",
   "tool.shape.physics.voxelize_pose": "Voxelize current pose",
