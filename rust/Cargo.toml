@@ -6,6 +6,7 @@ members = [
     "noise_lib",
     "voxel_lib",
     "voxel_gpu",
+    "cloth_gpu",
     "metaball_lib",
     "color_lib",
     "patina_lib",

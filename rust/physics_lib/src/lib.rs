@@ -25,14 +25,24 @@
 //! 本 crate 不依赖 MC 或第三方物理库。
 
 mod collision;
+pub mod cloth_gpu;
 mod hull;
 mod math;
+mod soft;
+mod soft_self;
 
 use collision::{aabb_overlap, collide_obb, Contact, Manifold, Obb};
 use hull::{collide_hull_hull, collide_hull_obb, collide_hull_sphere, Hull, WorldHull};
 use math::{Mat3, Quat, Vec3};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+
+pub use soft::{
+    cloth_step_arrays, cloth_step_arrays_mesh, cloth_step_arrays_self, CLOTH_CONSTRAINT_STRIDE,
+    cloth_step_arrays_self_gpu, cloth_resolve_self_contacts_f32, merge_world_boxes_f32,
+    CLOTH_PARAM_COUNT, CLOTH_SELF_PARAM_COUNT,
+};
+pub use cloth_gpu::ClothGpuSolver;
 
 /// 每个刚体的 f32 元素个数。
 ///

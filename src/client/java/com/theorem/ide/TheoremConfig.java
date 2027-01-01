@@ -19,8 +19,20 @@ import java.util.List;
  */
 public class TheoremConfig {
 
-    private static final Path CONFIG_FILE = FabricLoader.getInstance().getConfigDir()
-        .resolve("theorem").resolve("config.json");
+    private static final Path CONFIG_FILE = resolveConfigFile();
+
+    /**
+     * 定位配置文件。正常游戏走 Fabric 的 config 目录；纯 Java 探针/离线工具里
+     * FabricLoader 未初始化（configDir 可能为 null）时退到工作目录 ./config/theorem，
+     * 让不启动游戏的建模/物理探针也能读取默认配置。
+     */
+    private static Path resolveConfigFile() {
+        try {
+            Path dir = FabricLoader.getInstance().getConfigDir();
+            if (dir != null) return dir.resolve("theorem").resolve("config.json");
+        } catch (Throwable ignored) {}
+        return Path.of("config", "theorem", "config.json").toAbsolutePath();
+    }
 
     private static boolean loaded;
 
@@ -45,6 +57,11 @@ public class TheoremConfig {
     public static final int THEME_DCC_GLOBAL  = 1;
     /** 见 {@link #THEME_FOLLOW_HOST}。 */
     public static final int THEME_DCC_SCOPED  = 2;
+
+    /** 建模曲面细分模式：常规（均匀参数网格，默认）。 */
+    public static final int MODELLING_SUBDIV_REGULAR = 0;
+    /** 建模曲面细分模式：自适应（按曲率细分；当前用于 Bezier 预览）。 */
+    public static final int MODELLING_SUBDIV_ADAPTIVE = 1;
 
     /**
      * 每次主题模式变化就自增。渲染入口拿它判断"要不要重新施加全局样式"。
@@ -156,6 +173,8 @@ public class TheoremConfig {
 
     private static boolean modellingCrossLines = true;
     private static float modellingLineWidth = 2.0f;
+    /** 见 {@link #MODELLING_SUBDIV_REGULAR}/{@link #MODELLING_SUBDIV_ADAPTIVE}。 */
+    private static int modellingSubdivisionMode = MODELLING_SUBDIV_REGULAR;
     private static float modellingColorR, modellingColorG = 1.0f, modellingColorB;
     private static float modellingInactiveR, modellingInactiveG = 0.5f, modellingInactiveB;
     private static boolean modellingRainbow;
@@ -339,6 +358,8 @@ public class TheoremConfig {
     public static boolean isModellingRainbow()      { ensureLoaded(); return modellingRainbow; }
     public static boolean isModellingRainbowPerEdge(){ ensureLoaded(); return modellingRainbowPerEdge; }
     public static float   getModellingRainbowSpeed(){ ensureLoaded(); return modellingRainbowSpeed; }
+    /** 建模曲面细分模式：{@link #MODELLING_SUBDIV_REGULAR} 或 {@link #MODELLING_SUBDIV_ADAPTIVE}。 */
+    public static int     getModellingSubdivisionMode() { ensureLoaded(); return modellingSubdivisionMode; }
 
     public static boolean isAetherflowCrossLines()     { ensureLoaded(); return aetherflowCrossLines; }
     public static float   getAetherflowLineWidth()     { ensureLoaded(); return aetherflowLineWidth; }
@@ -467,6 +488,11 @@ public class TheoremConfig {
     public static void setWireframeRainbowSpeed(float v) { wireframeRainbowSpeed = v; }
     public static void setModellingCrossLines(boolean v) { modellingCrossLines = v; }
     public static void setModellingLineWidth(float v) { modellingLineWidth = v; }
+    /** 设置建模曲面细分模式；非法值回退到常规细分。写入后调用方负责 saveConfig()。 */
+    public static void setModellingSubdivisionMode(int v) {
+        modellingSubdivisionMode = v == MODELLING_SUBDIV_ADAPTIVE
+            ? MODELLING_SUBDIV_ADAPTIVE : MODELLING_SUBDIV_REGULAR;
+    }
     public static void setModellingColor(float r, float g, float b) { modellingColorR = r; modellingColorG = g; modellingColorB = b; }
     public static void setModellingInactiveColor(float r, float g, float b) { modellingInactiveR = r; modellingInactiveG = g; modellingInactiveB = b; }
     public static void setModellingRainbow(boolean v) { modellingRainbow = v; }
@@ -603,6 +629,8 @@ public class TheoremConfig {
         @SerializedName("modellingRainbow") boolean modellingRainbow;
         @SerializedName("modellingRainbowPerEdge") boolean modellingRainbowPerEdge = true;
         @SerializedName("modellingRainbowSpeed") float modellingRainbowSpeed = 1.0f;
+        /** 0=常规（默认；旧配置缺失该键时也落在这里），1=自适应。 */
+        @SerializedName("modellingSubdivisionMode") int modellingSubdivisionMode = TheoremConfig.MODELLING_SUBDIV_REGULAR;
         @SerializedName("aetherflowCrossLines") boolean aetherflowCrossLines = true;
         @SerializedName("aetherflowLineWidth") float aetherflowLineWidth = 2.0f;
         @SerializedName("aetherflowColorR") float aetherflowColorR = 1.0f;
@@ -692,6 +720,7 @@ public class TheoremConfig {
             modellingRainbow = TheoremConfig.modellingRainbow;
             modellingRainbowPerEdge = TheoremConfig.modellingRainbowPerEdge;
             modellingRainbowSpeed = TheoremConfig.modellingRainbowSpeed;
+            modellingSubdivisionMode = TheoremConfig.modellingSubdivisionMode;
             aetherflowCrossLines = TheoremConfig.aetherflowCrossLines;
             aetherflowLineWidth = TheoremConfig.aetherflowLineWidth;
             aetherflowColorR = TheoremConfig.aetherflowColorR;
@@ -796,6 +825,8 @@ public class TheoremConfig {
             TheoremConfig.modellingRainbow = modellingRainbow;
             TheoremConfig.modellingRainbowPerEdge = modellingRainbowPerEdge;
             TheoremConfig.modellingRainbowSpeed = modellingRainbowSpeed;
+            // 旧配置没有该键时默认常规细分；非法值由 setter 回退。
+            TheoremConfig.setModellingSubdivisionMode(modellingSubdivisionMode);
             TheoremConfig.aetherflowCrossLines = aetherflowCrossLines;
             TheoremConfig.aetherflowLineWidth = aetherflowLineWidth;
             TheoremConfig.aetherflowColorR = aetherflowColorR;

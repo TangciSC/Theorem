@@ -373,6 +373,8 @@ public class TheoremIDE {
         TheoremAnim.beginWindowFade(ideFade);
 
         if (ImGui.begin(I18n.get("ide.title"), open, ideWinFlags)) {
+            // 主 IDE 不走 TheoremWindowScope.frame：同样把越界的历史窗口夹回当前视口。
+            com.theorem.ui.TheoremWindowScope.clampWindowToViewport();
             boolean alphaPushed = TheoremAnim.applyAlpha(ideFade);
             try {
 

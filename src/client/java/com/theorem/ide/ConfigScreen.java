@@ -557,6 +557,22 @@ public final class ConfigScreen {
     }
 
     private static void renderModelling() {
+        // 曲面细分模式：常规（均匀网格，默认）或自适应（按曲率；当前用于 Bezier 预览）。
+        ImGuiSafe.text(I18n.get("config.modelling_subdiv_section"));
+        int subdivMode = TheoremConfig.getModellingSubdivisionMode();
+        if (ImGui.radioButton(I18n.get("config.modelling_subdiv_regular"),
+                subdivMode == TheoremConfig.MODELLING_SUBDIV_REGULAR)) {
+            TheoremConfig.setModellingSubdivisionMode(TheoremConfig.MODELLING_SUBDIV_REGULAR);
+            TheoremConfig.saveConfig();
+        }
+        if (ImGui.radioButton(I18n.get("config.modelling_subdiv_adaptive"),
+                subdivMode == TheoremConfig.MODELLING_SUBDIV_ADAPTIVE)) {
+            TheoremConfig.setModellingSubdivisionMode(TheoremConfig.MODELLING_SUBDIV_ADAPTIVE);
+            TheoremConfig.saveConfig();
+        }
+        ImGuiSafe.textWrapped(I18n.get("config.modelling_subdiv_hint"));
+        ImGui.separator();
+
         boolean cl = TheoremConfig.isModellingCrossLines();
         if (ImGui.checkbox(I18n.get("config.wireframe_cross"), cl)) {
             TheoremConfig.setModellingCrossLines(!cl);

@@ -11,6 +11,7 @@ import com.moulberry.axiom.core_rendering.AxiomRenderer;
 import com.moulberry.axiom.render.AxiomVertexData;
 import com.moulberry.axiom.render.AxiomWorldRenderContext;
 import com.moulberry.axiom.utils.RenderHelper;
+import com.theorem.ui.AxiomRenderCompat;
 import org.joml.Matrix4f;
 
 import java.util.*;
@@ -138,6 +139,56 @@ public final class WireframeUtils {
         }
         for (AxiomDrawBuffer buffer : mesh.buffers) {
             drawBuffer(ctx, buffer, false, tr, tg, tb, ta);
+        }
+    }
+
+    /**
+     * 动态边线渲染（布料等每帧移动的高频网格）：用 Axiom 的 LINES 管线，每条边只写
+     * 2 个顶点（POSITION_COLOR_NORMAL_LINE_WIDTH），无几何哈希/粗线带展开/每帧分配边集合。
+     * 调用方传入已固化的 long[] 边数组（见 ClothScene.getRenderEdgeKeys）。
+     */
+    public static void renderDynamicEdges(AxiomWorldRenderContext ctx, Point3d[] verts, long[] edges,
+                                          float r, float g, float b, float alpha, float lineWidth) {
+        if (verts == null || verts.length == 0 || edges == null || edges.length == 0) return;
+        int colR = Math.max(0, Math.min(255, Math.round(r * 255f)));
+        int colG = Math.max(0, Math.min(255, Math.round(g * 255f)));
+        int colB = Math.max(0, Math.min(255, Math.round(b * 255f)));
+        int argb = 0xFF000000 | (colR << 16) | (colG << 8) | colB;
+        float width = Math.max(1.0f, lineWidth);
+        Matrix4f modelView = modelViewMatrix(ctx);
+        RenderHelper.pushModelViewMatrix(modelView);
+        try {
+            AxiomRenderer.setLineWidthLegacy(width);
+            AxiomRenderer.setShaderColour(r, g, b, alpha);
+            AxiomRenderCompat.draw(AxiomRenderCompat.SLOT_CLOTH_LINES,
+                AxiomRenderPipelines.LINES_WITHOUT_WRITE_DEPTH, PrimitiveTopology.LINES,
+                DefaultVertexFormat.POSITION_COLOR_NORMAL_LINE_WIDTH, buf -> {
+                    int count = edges.length;
+                    for (int ei = 0; ei < count; ei++) {
+                        long key = edges[ei];
+                        int ia = (int) (key >>> 32);
+                        int ib = (int) (key & 0xFFFFFFFFL);
+                        if (ia < 0 || ib < 0 || ia >= verts.length || ib >= verts.length) continue;
+                        Point3d pa = verts[ia];
+                        Point3d pb = verts[ib];
+                        double dx = pb.x - pa.x, dy = pb.y - pa.y, dz = pb.z - pa.z;
+                        double len = Math.sqrt(dx * dx + dy * dy + dz * dz);
+                        if (len < 1.0e-9) continue;
+                        float nx = (float) (dx / len), ny = (float) (dy / len), nz = (float) (dz / len);
+                        buf.addVertex((float) pa.x, (float) pa.y, (float) pa.z).setColor(argb)
+                            .setNormal(nx, ny, nz).setLineWidth(width);
+                        buf.addVertex((float) pb.x, (float) pb.y, (float) pb.z).setColor(argb)
+                            .setNormal(nx, ny, nz).setLineWidth(width);
+                    }
+                });
+            if (alpha > 0.0f) {
+                AxiomRenderer.setShaderColour(r, g, b, alpha * 0.3f);
+                AxiomRenderCompat.drawAgain(AxiomRenderCompat.SLOT_CLOTH_LINES,
+                    AxiomRenderPipelines.LINES_IGNORE_DEPTH);
+            }
+        } finally {
+            AxiomRenderer.setShaderColour(1f, 1f, 1f, 1f);
+            RenderHelper.popModelViewStack();
         }
     }
 

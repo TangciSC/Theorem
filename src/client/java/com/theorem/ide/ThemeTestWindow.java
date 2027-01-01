@@ -164,6 +164,7 @@ public final class ThemeTestWindow {
 
         ImGui.setNextWindowSize(860f, 660f, ImGuiCond.FirstUseEver);
         if (ImGui.begin(I18n.get("themetest.title"), open)) {
+            com.theorem.ui.TheoremWindowScope.clampWindowToViewport();
             renderDiagnostics();
             ImGui.separatorText(I18n.get("themetest.validation"));
             renderValidation();

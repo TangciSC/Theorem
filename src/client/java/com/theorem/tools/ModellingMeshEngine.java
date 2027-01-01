@@ -33,19 +33,88 @@ public class ModellingMeshEngine {
 
     // ---- 网格参数(壳 UI 直接读写) ----
 
+    /**
+     * 曲面细分精度最高档。第十八阶段重标定：档位 5 = 第十七阶段的 1 档效果（目标格距 2 格），
+     * 最高档 10 = 第十七阶段的 6 档效果（目标格距 0.0625 格）；64 格见方曲面在档位 L 下为 2^L 段。
+     */
+    public static final int MAX_SUBDIV_LEVEL = 10;
+    /** 单轴分段安全上限（1024 段 → 约 105 万顶面顶点）；超过后按上限截断，防止巨量网格卡死。 */
+    public static final int MAX_SUBDIV_SEGMENTS = 1024;
+    /**
+     * 细分精度的世界空间基准尺寸（格/方块）：64 格见方的曲面在档位 L 下为 2^L 等分；
+     * 档位 5 的目标格距为 2 格（等于第十七阶段 1 档），档位 10 为 0.0625 格（等于第十七阶段 6 档）。
+     */
+    public static final double SUBDIV_REFERENCE_SIZE = 64.0;
+    /** 自适应模式顶面三角形数预算（有效深度 6 = 新 10 档/旧 6 档基准 120k；更深的未来档位按 4 倍提升并封顶）。 */
+    public static final int ADAPTIVE_TRIANGLE_BUDGET = 120_000;
+    public static final int MAX_ADAPTIVE_TRIANGLE_BUDGET = 480_000;
+
+    public static int clampSubdivLevel(int level) {
+        return Math.max(1, Math.min(MAX_SUBDIV_LEVEL, level));
+    }
+
+    /** 档位 → 目标世界格距（格，1 格 = 1 方块）：64 / 2^档，与曲面尺寸无关（5 档=2 格、10 档=0.0625 格）。 */
+    public static double subdivTargetCell(int level) {
+        return SUBDIV_REFERENCE_SIZE / (double) (1 << clampSubdivLevel(level));
+    }
+
+    /**
+     * 沿某参数方向的世界长度 → 分段数。
+     *
+     * <p>档位 L 的目标格距为 {@code 64/2^L} 格（档位 5=2 格、6=1 格、7=0.5 格、10=0.0625 格）：
+     * 世界长度越大分段越多，大曲面不会因为“沿参数域只分 2^L 段”而变粗。最小相对密度沿用
+     * 第十七阶段的 {@code 2^(L-4)} 段（L≤4 时 1 段），因此新档位 N 与第十七阶段 N-4 档在
+     * 所有尺寸上效果一致；单轴最多 {@link #MAX_SUBDIV_SEGMENTS} 段。
+     */
+    public static int subdivSegmentsForExtent(double worldExtent, int level) {
+        int l = clampSubdivLevel(level);
+        int legacy = Math.max(1, 1 << Math.max(0, l - 4));
+        double extent = (Double.isFinite(worldExtent) && worldExtent > 0.0) ? worldExtent : 0.0;
+        long byCell = (long) Math.floor(extent / subdivTargetCell(l) + 1.0e-9);
+        long wanted = Math.max((long) legacy, byCell);
+        return (int) Math.max(1L, Math.min((long) MAX_SUBDIV_SEGMENTS, wanted));
+    }
+
+    @FunctionalInterface
+    private interface SurfaceSampler {
+        Vec3 sample(double u, double v);
+    }
+
+    /** 曲面两条 u 方向边界与两条 v 方向边界的平均弧长（世界单位，各 32 段折线）。 */
+    private static double[] surfaceExtentsUv(SurfaceSampler f) {
+        final int steps = 32;
+        double u0 = polylineLength(f, true, 0.0, steps);
+        double u1 = polylineLength(f, true, 1.0, steps);
+        double v0 = polylineLength(f, false, 0.0, steps);
+        double v1 = polylineLength(f, false, 1.0, steps);
+        return new double[]{(u0 + u1) * 0.5, (v0 + v1) * 0.5};
+    }
+
+    private static double polylineLength(SurfaceSampler f, boolean alongU, double fixed, int steps) {
+        Vec3 prev = alongU ? f.sample(0.0, fixed) : f.sample(fixed, 0.0);
+        double len = 0.0;
+        for (int i = 1; i <= steps; i++) {
+            double t = (double) i / steps;
+            Vec3 cur = alongU ? f.sample(t, fixed) : f.sample(fixed, t);
+            len += cur.distanceTo(prev);
+            prev = cur;
+        }
+        return len;
+    }
+
     public ModellingTool.Mode mode = ModellingTool.Mode.CONVEX;
     public float thickness = 1.0f;
     public boolean thickenAlongNormal = true;
-    public int bezierSubdivLevel = 3;
-    public int flatSubdivLevel = 4;
-    public int catmullRomSubdivLevel = 3;
+    public int bezierSubdivLevel = 7;
+    public int flatSubdivLevel = 8;
+    public int catmullRomSubdivLevel = 7;
     public int revSegments = 16;
     public boolean revSmoothProfile = true;
-    public int revSubdivLevel = 3;
+    public int revSubdivLevel = 7;
     public float revStartAngle = 0f;
     public float revEndAngle = 360f;
     public boolean ruledSmooth = true;
-    public int ruledSubdivLevel = 3;
+    public int ruledSubdivLevel = 7;
 
     // ---- 曲面程序化模板（GRID / TRUSS）+ 通用波纹调制 ----
     //
@@ -132,6 +201,18 @@ public class ModellingMeshEngine {
     public int lastGizmoHash;
     public Point3d[] surfaceTopVerts;
     public int[][] surfaceTopFaces;
+    /**
+     * 布料模拟使用的<b>未加厚顶面</b>网格（SOLID 曲面模板；模板/CONVEX/无有效网格时为 null）。
+     * 与 cachedVertices/cachedFaces 不同：不包含背面/侧壁，也不随 thickness 改变。
+     */
+    public Point3d[] sheetVerts;
+    public int[][] sheetFaces;
+    // ---- 固定后的布料姿态（仅内存中的静态网格；不随设置保存） ----
+    private Point3d[] frozenTopVerts;
+    private int[][] frozenTopFaces;
+    private Point3d[] frozenMeshVerts;
+    private int[][] frozenMeshFaces;
+    private float frozenThickness;
     public List<GizmoList> gridColumns = new ArrayList<>();
     public int activeColumnIdx = -1;
 
@@ -202,6 +283,10 @@ public class ModellingMeshEngine {
             applySolidWave(tmp, tfl, nml);
             for (int i = 0; i < n; i++) sorted[i] = new Vec3(tmp.get(i).x, tmp.get(i).y, tmp.get(i).z);
         }
+
+        sheetVerts = new Point3d[n];
+        for (int i = 0; i < n; i++) sheetVerts[i] = new Point3d(sorted[i].x, sorted[i].y, sorted[i].z);
+        sheetFaces = topFaces;
 
         for (int i = 0; i < n; i++) {
             allVerts[i] = new Point3d(sorted[i].x, sorted[i].y, sorted[i].z);
@@ -290,13 +375,89 @@ public class ModellingMeshEngine {
         return h;
     }
 
+    /** 是否已将一次布料模拟姿态固定为静态网格。 */
+    public boolean hasFrozenCloth() {
+        return frozenMeshVerts != null && frozenMeshFaces != null;
+    }
+
+    public int getFrozenTopVertexCount() {
+        return frozenTopVerts == null ? 0 : frozenTopVerts.length;
+    }
+
+    public int getFrozenTopFaceCount() {
+        return frozenTopFaces == null ? 0 : frozenTopFaces.length;
+    }
+
+    public float getFrozenThickness() {
+        return frozenThickness;
+    }
+
+    /**
+     * 把当前模拟布料顶面（世界坐标、固定步边界）固定为静态曲面：用当前建模厚度/方向
+     * 加厚成闭合网格，供预览与体素化。只保存在内存；解除或体素化成功后清除。
+     */
+    public boolean freezeClothPose(Point3d[] worldTopVerts, int[][] topFaces) {
+        int n = worldTopVerts == null ? 0 : worldTopVerts.length;
+        if (n < 3 || topFaces == null || topFaces.length == 0) return false;
+        List<Point3d> top = Arrays.asList(worldTopVerts);
+        List<int[]> faces = Arrays.asList(topFaces);
+        Vec3[] normals = null;
+        if (thickenAlongNormal) {
+            if (com.theorem.ide.TheoremConfig.isUnifiedNormals()) {
+                normals = CurveMath.uniformNormals(top, faces);
+            } else {
+                normals = CurveMath.vertexNormals(top, faces);
+            }
+        }
+        MeshBuilder.ThickMesh tm = MeshBuilder.thicken(top, faces, normals, thickness);
+        frozenTopVerts = worldTopVerts;
+        frozenTopFaces = topFaces;
+        frozenMeshVerts = tm.verts;
+        frozenMeshFaces = tm.faces.toArray(new int[0][]);
+        frozenThickness = thickness;
+        cachedVertices = frozenMeshVerts;
+        cachedFaces = frozenMeshFaces;
+        sheetVerts = frozenTopVerts;
+        sheetFaces = frozenTopFaces;
+        surfaceTopVerts = frozenTopVerts;
+        surfaceTopFaces = frozenTopFaces;
+        return true;
+    }
+
+    /** 解除固定，丢弃静态模拟姿态；控制点仍然有效，下一次网格计算回到参数曲面。 */
+    public void clearFrozenCloth() {
+        frozenTopVerts = null;
+        frozenTopFaces = null;
+        frozenMeshVerts = null;
+        frozenMeshFaces = null;
+        frozenThickness = 0f;
+        cachedVertices = null;
+        cachedFaces = null;
+        sheetVerts = null;
+        sheetFaces = null;
+        surfaceTopVerts = null;
+        surfaceTopFaces = null;
+        lastGizmoHash = 0;
+    }
+
     void computeMesh() {
+        if (hasFrozenCloth()) {
+            cachedVertices = frozenMeshVerts;
+            cachedFaces = frozenMeshFaces;
+            sheetVerts = frozenTopVerts;
+            sheetFaces = frozenTopFaces;
+            surfaceTopVerts = frozenTopVerts;
+            surfaceTopFaces = frozenTopFaces;
+            return;
+        }
         int hash = bezierHash();
         if (hash == lastGizmoHash && cachedFaces != null) return;
         // 拖动 / gizmo 插值 / 拖参数滑块时 hash 每帧变化：限频重建，避免大网格每帧全量重算
         if (!meshThrottle.allow()) return;
         lastGizmoHash = hash;
         styleResetGrid();
+        sheetVerts = null;
+        sheetFaces = null;
 
         if (mode == ModellingTool.Mode.TRI_STRIP) { computeStrip(); return; }
         if (mode == ModellingTool.Mode.TRI_FAN)   { computeFan(); return; }
@@ -346,6 +507,9 @@ public class ModellingMeshEngine {
         }
         h = 31 * h + mode.ordinal();
         h = 31 * h + Float.floatToIntBits(thickness);
+        h = 31 * h + (thickenAlongNormal ? 1 : 0);
+        h = 31 * h + (com.theorem.ide.TheoremConfig.isUnifiedNormals() ? 1 : 0);
+        h = 31 * h + com.theorem.ide.TheoremConfig.getModellingSubdivisionMode();
         h = 31 * h + bezierSubdivLevel;
         h = 31 * h + flatSubdivLevel;
         h = 31 * h + catmullRomSubdivLevel;
@@ -394,40 +558,225 @@ public class ModellingMeshEngine {
         return h;
     }
 
-    private void adaptiveTessellate(List<List<Vec3>> ctrl, int depth,
-                                     List<Point3d> vertices, List<int[]> faces,
-                                     int maxDepth, double tolerance) {
-        if (depth >= maxDepth || CurveMath.maxCurvature(ctrl) < tolerance) {
-            int base = vertices.size();
-            int cols = ctrl.size();
-            int rows = ctrl.get(0).size();
+    /** 无裂缝自适应 Bézier 网格：参数域四叉树叶 + 全局共享顶点 + T 接缝协调三角化。 */
+    static final class AdaptiveMesh {
+        final List<Point3d> verts;
+        final List<int[]> faces;
+        final int leafCount;
+        final int stitchedCells;
 
-            for (int ci = 0; ci < cols; ci++) {
-                double u = (double) ci / (cols - 1);
-                for (int ri = 0; ri < rows; ri++) {
-                    double v = (double) ri / (rows - 1);
-                    Vec3 pt = CurveMath.bezierSurface(ctrl, u, v);
-                    vertices.add(new Point3d(pt.x, pt.y, pt.z));
-                }
-            }
-            for (int ci = 0; ci < cols - 1; ci++) {
-                for (int ri = 0; ri < rows - 1; ri++) {
-                    int a = base + ci * rows + ri;
-                    int b = base + (ci + 1) * rows + ri;
-                    int c = base + (ci + 1) * rows + ri + 1;
-                    int d = base + ci * rows + ri + 1;
-                    faces.add(new int[]{a, b, c});
-                    faces.add(new int[]{a, c, d});
-                }
-            }
+        AdaptiveMesh(List<Point3d> verts, List<int[]> faces, int leafCount, int stitchedCells) {
+            this.verts = verts;
+            this.faces = faces;
+            this.leafCount = leafCount;
+            this.stitchedCells = stitchedCells;
+        }
+    }
+
+    /** 自适应四叉树叶：参数域整数格坐标（单位 1/2^level），边长 size 格。 */
+    private static final class AdaptiveCell {
+        final int u0;
+        final int v0;
+        final int size;
+
+        AdaptiveCell(int u0, int v0, int size) {
+            this.u0 = u0;
+            this.v0 = v0;
+            this.size = size;
+        }
+    }
+
+    /** 按曲率判据递归收集叶 patch（p00/p10/p01/p11 分别对应参数域四个象限）。 */
+    private static void collectAdaptiveCells(List<List<Vec3>> ctrl, int depth, int u0, int v0, int size,
+                                             int maxDepth, double tolerance, int maxLeaves,
+                                             List<AdaptiveCell> out) {
+        // 达到叶预算时不再分裂（保留已有叶）：拓扑仍然闭合协调，只是细节更粗。
+        if (depth >= maxDepth || out.size() >= maxLeaves
+                || CurveMath.maxCurvature(ctrl) < tolerance) {
+            out.add(new AdaptiveCell(u0, v0, size));
             return;
         }
-
         CurveMath.SubdivResult sub = CurveMath.subdivideSurface(ctrl);
-        adaptiveTessellate(sub.p00, depth + 1, vertices, faces, maxDepth, tolerance);
-        adaptiveTessellate(sub.p10, depth + 1, vertices, faces, maxDepth, tolerance);
-        adaptiveTessellate(sub.p01, depth + 1, vertices, faces, maxDepth, tolerance);
-        adaptiveTessellate(sub.p11, depth + 1, vertices, faces, maxDepth, tolerance);
+        int half = size / 2;
+        collectAdaptiveCells(sub.p00, depth + 1, u0, v0, half, maxDepth, tolerance, maxLeaves, out);
+        collectAdaptiveCells(sub.p10, depth + 1, u0 + half, v0, half, maxDepth, tolerance, maxLeaves, out);
+        collectAdaptiveCells(sub.p01, depth + 1, u0, v0 + half, half, maxDepth, tolerance, maxLeaves, out);
+        collectAdaptiveCells(sub.p11, depth + 1, u0 + half, v0 + half, half, maxDepth, tolerance, maxLeaves, out);
+    }
+
+    /** 参数坐标量化精度（1/2^24）：相邻叶边界上数学相同的采样点得到同一个键。 */
+    private static final long PARAM_QUANT = 1L << 24;
+
+    private static long quantCoord(double x) {
+        return Math.round(x * PARAM_QUANT);
+    }
+
+    /** 参数点 (u,v) 的全局键：u、v 各占 25 bit 量化值。 */
+    private static long paramKey(double u, double v) {
+        long ku = quantCoord(u);
+        long kv = quantCoord(v);
+        return ku * (PARAM_QUANT + 1L) + kv;
+    }
+
+    private static void registerBoundary(HashMap<Long, TreeMap<Long, Integer>> lines,
+                                         long lineKey, long pointKey, int vertexId) {
+        lines.computeIfAbsent(lineKey, k -> new TreeMap<>()).put(pointKey, vertexId);
+    }
+
+    /** 取一条参数坐标线上 [lo,hi] 区间内按升序/降序排列的顶点下标（含端点）。 */
+    private static List<Integer> lineRange(TreeMap<Long, Integer> line, long lo, long hi, boolean ascending) {
+        List<Integer> out = new ArrayList<>();
+        if (line == null) return out;
+        long a = Math.min(lo, hi);
+        long b = Math.max(lo, hi);
+        NavigableMap<Long, Integer> sub = line.subMap(a, true, b, true);
+        if (ascending) {
+            out.addAll(sub.values());
+        } else {
+            out.addAll(sub.descendingMap().values());
+        }
+        return out;
+    }
+
+    private static void appendSkipping(List<Integer> out, List<Integer> src, int skipStart, int skipEnd) {
+        int from = Math.min(skipStart, src.size());
+        int to = Math.max(from, src.size() - skipEnd);
+        for (int i = from; i < to; i++) out.add(src.get(i));
+    }
+
+    /**
+     * 构造无 T 接缝的自适应 Bézier 顶面网格（保留每个叶的控制网格采样密度）。
+     *
+     * <p>参数域按 1/2^level 的整数格离散；四叉树每个叶节点是一个参数矩形，叶内按控制
+     * 网格分辨率 (cols x rows) 采样。同一参数坐标只求值/存储一次：相邻叶的共享边界
+     * 天然使用同一批顶点。然而相邻叶深度不同时，较细一侧沿共享边界的采样点会更密，
+     * 较粗叶的边界上会出现额外点（T 形接缝）。
+     *
+     * <p>解决方式：把所有叶的边界采样点按参数坐标线（u=const 或 v=const）登记到有序
+     * 索引；每个叶在构造边界单元格时，从索引中取出该边区间内的**全部**端点（自己的
+     * 采样 + 邻叶更细的采样）。若单元格边界没有额外点，仍用原来的对角线两三角剖分；
+     * 若被细分，则在该单元格中心增加一个顶点，沿包含额外点的多边形边界扇形剖分。
+     * 因为每条内部边两侧看到的是同一组参数端点，网格严格协调、无裂缝、无 T 接缝，
+     * 可直接用于加厚封闭壳、布料顶面与体素化。
+     *
+     * <p>常规模式不经过此函数，行为与此前完全一致。
+     */
+    private AdaptiveMesh buildAdaptiveBezierMesh(List<List<Vec3>> ctrl, int level) {
+        // 档位重标定：新档 L 的自适应深度等同于第十七阶段的 L-4 档（新 5=旧 1、新 10=旧 6）；
+        // 新 1–4 没有对应旧档（旧最小 1 档 = 深度 1），取有效深度 0（单格不细分，比旧 1 更粗），
+        // 与常规模式新 1–4 档最小 1 段保持一致。
+        int maxDepth = Math.max(0, clampSubdivLevel(level) - 4);
+        double tolerance = 1.5 / Math.pow(2, maxDepth);
+        int cols = ctrl.size();
+        int rows = ctrl.get(0).size();
+        // 每个叶按控制网分辨率采样：基础三角形 = 2×(cols-1)×(rows-1)。按全局预算限制叶数。
+        int baseTrianglesPerLeaf = Math.max(1, (cols - 1) * (rows - 1) * 2);
+        // 叶预算沿用旧版规则（有效深度 6 以内为 120k；保留扩展公式以兼容未来更高深度）。
+        int budget = Math.min(MAX_ADAPTIVE_TRIANGLE_BUDGET,
+            ADAPTIVE_TRIANGLE_BUDGET << Math.min(2, Math.max(0, maxDepth - 6)));
+        int maxLeaves = Math.max(1, budget / baseTrianglesPerLeaf);
+        List<AdaptiveCell> cells = new ArrayList<>();
+        collectAdaptiveCells(ctrl, 0, 0, 0, 1 << maxDepth, maxDepth, tolerance, maxLeaves, cells);
+
+        int grid = 1 << maxDepth;
+        int leaves = cells.size();
+        double[][] us = new double[leaves][];
+        double[][] vs = new double[leaves][];
+        int[][][] sampleIds = new int[leaves][cols][rows];
+
+        List<Point3d> verts = new ArrayList<>();
+        HashMap<Long, Integer> byParam = new HashMap<>();
+        HashMap<Long, TreeMap<Long, Integer>> horizontal = new HashMap<>();
+        HashMap<Long, TreeMap<Long, Integer>> vertical = new HashMap<>();
+
+        for (int c = 0; c < leaves; c++) {
+            AdaptiveCell cell = cells.get(c);
+            double[] uu = new double[cols];
+            double[] vv = new double[rows];
+            for (int i = 0; i < cols; i++) {
+                uu[i] = (cell.u0 + (double) cell.size * i / (cols - 1)) / grid;
+            }
+            for (int j = 0; j < rows; j++) {
+                vv[j] = (cell.v0 + (double) cell.size * j / (rows - 1)) / grid;
+            }
+            us[c] = uu;
+            vs[c] = vv;
+            for (int i = 0; i < cols; i++) {
+                for (int j = 0; j < rows; j++) {
+                    long key = paramKey(uu[i], vv[j]);
+                    Integer id = byParam.get(key);
+                    if (id == null) {
+                        Vec3 p = CurveMath.bezierSurface(ctrl, uu[i], vv[j]);
+                        id = verts.size();
+                        verts.add(new Point3d(p.x, p.y, p.z));
+                        byParam.put(key, id);
+                    }
+                    sampleIds[c][i][j] = id;
+                }
+            }
+            // 登记四条边界线上的全部采样点；相邻叶/重复采样会映射到同一顶点。
+            for (int i = 0; i < cols; i++) {
+                registerBoundary(horizontal, quantCoord(vv[0]), quantCoord(uu[i]), sampleIds[c][i][0]);
+                registerBoundary(horizontal, quantCoord(vv[rows - 1]), quantCoord(uu[i]), sampleIds[c][i][rows - 1]);
+            }
+            for (int j = 0; j < rows; j++) {
+                registerBoundary(vertical, quantCoord(uu[0]), quantCoord(vv[j]), sampleIds[c][0][j]);
+                registerBoundary(vertical, quantCoord(uu[cols - 1]), quantCoord(vv[j]), sampleIds[c][cols - 1][j]);
+            }
+        }
+
+        List<int[]> faces = new ArrayList<>();
+        int stitched = 0;
+        for (int c = 0; c < leaves; c++) {
+            double[] uu = us[c];
+            double[] vv = vs[c];
+            int[][] ids = sampleIds[c];
+            TreeMap<Long, Integer> bottomLine = horizontal.get(quantCoord(vv[0]));
+            TreeMap<Long, Integer> topLine = horizontal.get(quantCoord(vv[rows - 1]));
+            TreeMap<Long, Integer> leftLine = vertical.get(quantCoord(uu[0]));
+            TreeMap<Long, Integer> rightLine = vertical.get(quantCoord(uu[cols - 1]));
+            for (int i = 0; i < cols - 1; i++) {
+                for (int j = 0; j < rows - 1; j++) {
+                    List<Integer> poly = new ArrayList<>(8);
+                    // 逆时针（参数域）：下边从左到右，右边从下到上，上边从右到左，左边从上到下。
+                    if (j == 0) {
+                        poly.addAll(lineRange(bottomLine, quantCoord(uu[i]), quantCoord(uu[i + 1]), true));
+                    } else {
+                        poly.add(ids[i][j]);
+                        poly.add(ids[i + 1][j]);
+                    }
+                    if (i == cols - 2) {
+                        appendSkipping(poly, lineRange(rightLine, quantCoord(vv[j]), quantCoord(vv[j + 1]), true), 1, 0);
+                    } else {
+                        poly.add(ids[i + 1][j + 1]);
+                    }
+                    if (j == rows - 2) {
+                        appendSkipping(poly, lineRange(topLine, quantCoord(uu[i]), quantCoord(uu[i + 1]), false), 1, 0);
+                    } else {
+                        poly.add(ids[i][j + 1]);
+                    }
+                    if (i == 0) {
+                        appendSkipping(poly, lineRange(leftLine, quantCoord(vv[j]), quantCoord(vv[j + 1]), false), 1, 1);
+                    }
+                    if (poly.size() == 4) {
+                        faces.add(new int[]{poly.get(0), poly.get(1), poly.get(2)});
+                        faces.add(new int[]{poly.get(0), poly.get(2), poly.get(3)});
+                    } else {
+                        // 单元格边界被邻叶更细的采样点细分：加单元格中心，沿多边形边界扇形剖分。
+                        double cu = (uu[i] + uu[i + 1]) * 0.5;
+                        double cv = (vv[j] + vv[j + 1]) * 0.5;
+                        Vec3 mid = CurveMath.bezierSurface(ctrl, cu, cv);
+                        int center = verts.size();
+                        verts.add(new Point3d(mid.x, mid.y, mid.z));
+                        for (int k = 0; k < poly.size(); k++) {
+                            faces.add(new int[]{center, poly.get(k), poly.get((k + 1) % poly.size())});
+                        }
+                        stitched++;
+                    }
+                }
+            }
+        }
+        return new AdaptiveMesh(verts, faces, leaves, stitched);
     }
 
     private void computeBezier() {
@@ -458,91 +807,77 @@ public class ModellingMeshEngine {
         List<List<Vec3>> ctrl = new ArrayList<>();
         for (int ci = 0; ci < padded.size(); ci++) ctrl.add(padded.get(ci));
 
-        // 曲面模板：用参数化均匀网格（自适应三角网格不适合按线布杆）
-        if (styleActive()) {
-            int gres = Math.max(2, Math.min(1 << Math.max(bezierSubdivLevel, 1), 32));
-            int gw = gres + 1, gh = gres + 1;
+        int level = clampSubdivLevel(bezierSubdivLevel);
+        boolean regular = com.theorem.ide.TheoremConfig.getModellingSubdivisionMode()
+            == com.theorem.ide.TheoremConfig.MODELLING_SUBDIV_REGULAR;
+        if (styleActive() || regular) {
+            // 世界空间精度：目标格距 4/2^档；大曲面自动更多分段，4 格及更小曲面保持旧版密度。
+            double[] ext = surfaceExtentsUv((u, v) -> CurveMath.bezierSurface(ctrl, u, v));
+            int segU = subdivSegmentsForExtent(ext[0], level);
+            int segV = subdivSegmentsForExtent(ext[1], level);
+            int gw = segU + 1, gh = segV + 1;
             List<Point3d> gv = new ArrayList<>(gw * gh);
-            for (int ui = 0; ui <= gres; ui++) {
-                double u = (double) ui / gres;
-                for (int vi = 0; vi <= gres; vi++) {
-                    double v = (double) vi / gres;
+            for (int ui = 0; ui <= segU; ui++) {
+                double u = (double) ui / segU;
+                for (int vi = 0; vi <= segV; vi++) {
+                    double v = (double) vi / segV;
                     Vec3 pt = CurveMath.bezierSurface(ctrl, u, v);
                     gv.add(new Point3d(pt.x, pt.y, pt.z));
                 }
             }
-            styleFromGrid(gw, gh, gv, null);
+            List<int[]> gfaces = new ArrayList<>(segU * segV * 2);
+            for (int ui = 0; ui < segU; ui++) {
+                for (int vi = 0; vi < segV; vi++) {
+                    int a = ui * gh + vi;
+                    int b = (ui + 1) * gh + vi;
+                    int c = (ui + 1) * gh + vi + 1;
+                    int d = ui * gh + vi + 1;
+                    gfaces.add(new int[]{a, b, c});
+                    gfaces.add(new int[]{a, c, d});
+                }
+            }
+            if (styleActive()) {
+                styleFromGrid(gw, gh, gv, null);
+                return;
+            }
+            // 常规细分：预览、封闭体与布料顶面共用同一张均匀网格；网格连续、无 T 形接缝。
+            Vec3[] normals = null;
+            if (thickenAlongNormal) {
+                if (com.theorem.ide.TheoremConfig.isUnifiedNormals()) {
+                    normals = CurveMath.uniformNormals(gv, gfaces);
+                } else {
+                    normals = CurveMath.vertexNormals(gv, gfaces);
+                }
+            }
+            if (styleWave) applySolidWave(gv, gfaces, normals);
+            sheetVerts = gv.toArray(new Point3d[0]);
+            sheetFaces = gfaces.toArray(new int[0][]);
+            MeshBuilder.ThickMesh tm = MeshBuilder.thicken(gv, gfaces, normals, thickness);
+            cachedVertices = tm.verts;
+            cachedFaces = tm.faces.toArray(new int[0][]);
             return;
         }
-
-        List<Point3d> topVerts = new ArrayList<>();
-        List<int[]> topFaces = new ArrayList<>();
-        int maxDepth = bezierSubdivLevel > 4 ? 4 : bezierSubdivLevel;
-        double tol = 1.5 / Math.pow(2, bezierSubdivLevel);
-        adaptiveTessellate(ctrl, 0, topVerts, topFaces, maxDepth, tol);
-
-        int n = topVerts.size();
+        // 自适应模式：按曲率收集四叉树叶，并在 T 接缝处共享顶点、扇形缝合。
+        // 同一张协调网格用于预览、封闭体与布料顶面（不再有叶 patch 独立顶点/裂缝）。
+        AdaptiveMesh adaptive = buildAdaptiveBezierMesh(ctrl, level);
+        List<Point3d> topVerts = adaptive.verts;
+        List<int[]> topFaces = adaptive.faces;
 
         Vec3[] normals = null;
-        int[] probeGroups = null;
         if (thickenAlongNormal) {
             if (com.theorem.ide.TheoremConfig.isUnifiedNormals()) {
                 normals = CurveMath.uniformNormals(topVerts, topFaces);
             } else {
                 normals = CurveMath.vertexNormals(topVerts, topFaces);
             }
-            Point3d[] probeVerts = new Point3d[n];
-            for (int i = 0; i < n; i++) {
-                Point3d p = topVerts.get(i);
-                Vec3 nm = normals[i];
-                probeVerts[i] = new Point3d(p.x - nm.x * 0.1, p.y - nm.y * 0.1, p.z - nm.z * 0.1);
-            }
-            probeGroups = MeshBuilder.vertexGroups(probeVerts, 0.05);
         }
-
         if (styleWave) applySolidWave(topVerts, topFaces, normals);
-        MeshBuilder.ThickMesh base = MeshBuilder.thicken(topVerts, topFaces, normals, thickness);
-        Point3d[] allVerts = base.verts;
-        List<int[]> allFaces = base.faces;
-
-        if (probeGroups != null && normals != null) {
-            int gCount = 0;
-            Point3d[] sum = new Point3d[n];
-            int[] cnt = new int[n];
-            for (int i = 0; i < n; i++) {
-                int g = probeGroups[i];
-                if (sum[g] == null) { sum[g] = new Point3d(0, 0, 0); gCount++; }
-                Point3d bp = allVerts[n + i];
-                sum[g] = new Point3d(sum[g].x + bp.x, sum[g].y + bp.y, sum[g].z + bp.z);
-                cnt[g]++;
-            }
-
-            int[] remap = new int[n];
-            Point3d[] weldedBot = new Point3d[gCount];
-            int wi = 0;
-            for (int g = 0; g < n; g++) {
-                if (cnt[g] == 0) continue;
-                weldedBot[wi] = new Point3d(sum[g].x / cnt[g], sum[g].y / cnt[g], sum[g].z / cnt[g]);
-                remap[g] = wi++;
-            }
-
-            int[] vertRemap = new int[n];
-            for (int i = 0; i < n; i++) vertRemap[i] = remap[probeGroups[i]];
-
-            Point3d[] newAllVerts = new Point3d[n + gCount];
-            System.arraycopy(allVerts, 0, newAllVerts, 0, n);
-            System.arraycopy(weldedBot, 0, newAllVerts, n, gCount);
-
-            for (int[] f : allFaces) {
-                for (int k = 0; k < f.length; k++) {
-                    if (f[k] >= n) f[k] = n + vertRemap[f[k] - n];
-                }
-            }
-            cachedVertices = newAllVerts;
-        } else {
-            cachedVertices = allVerts;
-        }
-        cachedFaces = allFaces.toArray(new int[0][]);
+        sheetVerts = topVerts.toArray(new Point3d[0]);
+        sheetFaces = topFaces.toArray(new int[0][]);
+        // 协调网格的顶点已共享，直接加厚即得闭合壳；不再需要按位置焊接底面顶点。
+        MeshBuilder.ThickMesh tm = MeshBuilder.thicken(topVerts, topFaces, normals, thickness);
+        cachedVertices = tm.verts;
+        cachedFaces = tm.faces.toArray(new int[0][]);
     }
 
     private void computeFlat() {
@@ -571,26 +906,30 @@ public class ModellingMeshEngine {
         }
 
         int cols = padded.size(), rows = padded.get(0).size();
-        int res = 1 << flatSubdivLevel;
-        int n = (res + 1) * (res + 1);
+        int level = clampSubdivLevel(flatSubdivLevel);
+        double[] ext = surfaceExtentsUv((u, v) -> CurveMath.bilinearSample(padded, u, v));
+        int segU = subdivSegmentsForExtent(ext[0], level);
+        int segV = subdivSegmentsForExtent(ext[1], level);
+        int gw = segU + 1, gh = segV + 1;
+        int n = gw * gh;
 
         List<Point3d> topVerts = new ArrayList<>(n);
-        List<int[]> topFaces = new ArrayList<>(res * res * 2);
+        List<int[]> topFaces = new ArrayList<>(segU * segV * 2);
 
-        for (int ui = 0; ui <= res; ui++) {
-            double u = (double) ui / res;
-            for (int vi = 0; vi <= res; vi++) {
-                double v = (double) vi / res;
+        for (int ui = 0; ui <= segU; ui++) {
+            double u = (double) ui / segU;
+            for (int vi = 0; vi <= segV; vi++) {
+                double v = (double) vi / segV;
                 Vec3 pt = CurveMath.bilinearSample(padded, u, v);
                 topVerts.add(new Point3d(pt.x, pt.y, pt.z));
             }
         }
-        for (int ui = 0; ui < res; ui++) {
-            for (int vi = 0; vi < res; vi++) {
-                int a = ui * (res + 1) + vi;
-                int b = (ui + 1) * (res + 1) + vi;
-                int c = (ui + 1) * (res + 1) + vi + 1;
-                int d = ui * (res + 1) + vi + 1;
+        for (int ui = 0; ui < segU; ui++) {
+            for (int vi = 0; vi < segV; vi++) {
+                int a = ui * gh + vi;
+                int b = (ui + 1) * gh + vi;
+                int c = (ui + 1) * gh + vi + 1;
+                int d = ui * gh + vi + 1;
                 topFaces.add(new int[]{a, b, c});
                 topFaces.add(new int[]{a, c, d});
             }
@@ -606,10 +945,12 @@ public class ModellingMeshEngine {
         }
 
         if (styleActive()) {
-            styleFromGrid(res + 1, res + 1, topVerts, nml);
+            styleFromGrid(gw, gh, topVerts, nml);
             return;
         }
         if (styleWave) applySolidWave(topVerts, topFaces, nml);
+        sheetVerts = topVerts.toArray(new Point3d[0]);
+        sheetFaces = topFaces.toArray(new int[0][]);
 
         // 加厚为封闭体：此处原有 35 行内联实现，与 MeshBuilder.thicken 逐字等价
         // （已用归一化文本比对确认），改为复用共享实现。
@@ -643,26 +984,30 @@ public class ModellingMeshEngine {
             padded.add(pc);
         }
 
-        int res = 1 << catmullRomSubdivLevel;
-        int n = (res + 1) * (res + 1);
+        int level = clampSubdivLevel(catmullRomSubdivLevel);
+        double[] ext = surfaceExtentsUv((u, v) -> CurveMath.catmullRom2D(u, v, padded));
+        int segU = subdivSegmentsForExtent(ext[0], level);
+        int segV = subdivSegmentsForExtent(ext[1], level);
+        int gw = segU + 1, gh = segV + 1;
+        int n = gw * gh;
 
         List<Point3d> topVerts = new ArrayList<>(n);
-        List<int[]> topFaces = new ArrayList<>(res * res * 2);
+        List<int[]> topFaces = new ArrayList<>(segU * segV * 2);
 
-        for (int ui = 0; ui <= res; ui++) {
-            double u = (double) ui / res;
-            for (int vi = 0; vi <= res; vi++) {
-                double v = (double) vi / res;
+        for (int ui = 0; ui <= segU; ui++) {
+            double u = (double) ui / segU;
+            for (int vi = 0; vi <= segV; vi++) {
+                double v = (double) vi / segV;
                 Vec3 pt = CurveMath.catmullRom2D(u, v, padded);
                 topVerts.add(new Point3d(pt.x, pt.y, pt.z));
             }
         }
-        for (int ui = 0; ui < res; ui++) {
-            for (int vi = 0; vi < res; vi++) {
-                int a = ui * (res + 1) + vi;
-                int b = (ui + 1) * (res + 1) + vi;
-                int c = (ui + 1) * (res + 1) + vi + 1;
-                int d = ui * (res + 1) + vi + 1;
+        for (int ui = 0; ui < segU; ui++) {
+            for (int vi = 0; vi < segV; vi++) {
+                int a = ui * gh + vi;
+                int b = (ui + 1) * gh + vi;
+                int c = (ui + 1) * gh + vi + 1;
+                int d = ui * gh + vi + 1;
                 topFaces.add(new int[]{a, b, c});
                 topFaces.add(new int[]{a, c, d});
             }
@@ -678,10 +1023,12 @@ public class ModellingMeshEngine {
         }
 
         if (styleActive()) {
-            styleFromGrid(res + 1, res + 1, topVerts, nml);
+            styleFromGrid(gw, gh, topVerts, nml);
             return;
         }
         if (styleWave) applySolidWave(topVerts, topFaces, nml);
+        sheetVerts = topVerts.toArray(new Point3d[0]);
+        sheetFaces = topFaces.toArray(new int[0][]);
 
         // 加厚为封闭体：此处原有 35 行内联实现，与 MeshBuilder.thicken 逐字等价
         // （已用归一化文本比对确认），改为复用共享实现。
@@ -765,8 +1112,18 @@ public class ModellingMeshEngine {
         List<Double> sampleH = new ArrayList<>();
         List<Double> sampleR = new ArrayList<>();
         if (revSmoothProfile && profileCount >= 3) {
-            int res = 1 << revSubdivLevel;
-            int samples = (profileCount - 1) * res + 1;
+            int level = clampSubdivLevel(revSubdivLevel);
+            int legacySeg = (profileCount - 1) * Math.max(1, 1 << Math.max(0, level - 4));
+            double profileLen = 0.0;
+            for (int i = 1; i < profileCount; i++) {
+                double dh = (sortedH[i] - sortedH[i - 1]) * axisLen;
+                double dr = sortedR[i] - sortedR[i - 1];
+                profileLen += Math.sqrt(dh * dh + dr * dr);
+            }
+            long byLen = (long) Math.floor(profileLen / subdivTargetCell(level) + 1.0e-9);
+            long profileSeg = Math.min((long) MAX_SUBDIV_SEGMENTS,
+                Math.max((long) legacySeg, Math.max(1L, byLen)));
+            int samples = (int) profileSeg + 1;
             List<Vec3> profileVerts = new ArrayList<>(profileCount);
             for (int i = 0; i < profileCount; i++) {
                 profileVerts.add(new Vec3(sortedH[i], sortedR[i], 0));
@@ -883,6 +1240,8 @@ public class ModellingMeshEngine {
         }
 
         if (styleWave) applySolidWave(topVerts, topFaces, nml);
+        sheetVerts = topVerts.toArray(new Point3d[0]);
+        sheetFaces = topFaces.toArray(new int[0][]);
         Point3d[] allVerts = new Point3d[n * 2];
         for (int i = 0; i < n; i++) {
             Point3d p = topVerts.get(i);
@@ -936,10 +1295,25 @@ public class ModellingMeshEngine {
         }
         if (rawCols.size() < 2) { cachedVertices = null; cachedFaces = null; return; }
 
-        int res = ruledSmooth ? (1 << ruledSubdivLevel) : 1;
         int maxPts = 0;
         for (var col : rawCols) maxPts = Math.max(maxPts, col.size());
-        int samples = (maxPts - 1) * res + 1;
+        int samples;
+        if (ruledSmooth) {
+            int level = clampSubdivLevel(ruledSubdivLevel);
+            int legacySeg = (maxPts - 1) * Math.max(1, 1 << Math.max(0, level - 4));
+            double maxLen = 0.0;
+            for (var col : rawCols) {
+                double len = 0.0;
+                for (int i = 1; i < col.size(); i++) len += col.get(i).distanceTo(col.get(i - 1));
+                maxLen = Math.max(maxLen, len);
+            }
+            long byLen = (long) Math.floor(maxLen / subdivTargetCell(level) + 1.0e-9);
+            long seg = Math.max((long) legacySeg, Math.max(1L, byLen));
+            seg = Math.min((long) MAX_SUBDIV_SEGMENTS, seg);
+            samples = (int) seg + 1;
+        } else {
+            samples = maxPts;
+        }
         if (samples < 2) { cachedVertices = null; cachedFaces = null; return; }
 
         List<List<Vec3>> curves = new ArrayList<>(rawCols.size());
@@ -1023,6 +1397,8 @@ public class ModellingMeshEngine {
             return;
         }
         if (styleWave) applySolidWave(topVerts, topFaces, nml);
+        sheetVerts = topVerts.toArray(new Point3d[0]);
+        sheetFaces = topFaces.toArray(new int[0][]);
 
         MeshBuilder.ThickMesh m = MeshBuilder.thicken(topVerts, topFaces, nml, thickness);
         cachedVertices = m.verts;
@@ -1376,12 +1752,15 @@ public class ModellingMeshEngine {
         int rows = Math.max(1, (int) Math.round(vLen / tileH));
         double cw = uLen / cols, ch = vLen / rows;
         double overlap = Math.max(0.0, Math.min(0.8, shingleOverlap));
-        double tileLen = ch / (1.0 - overlap);
+        // 瓦片长度按重叠率放大；小曲面（v 长度小于瓦片长度，默认 4m 瓦片 ×1.5 约 6m 以上）
+        // 原本会因全部格点越界而生成空网格。这里把瓦片长度夹到曲面长度，并把每行上缘截到
+        // vLen，最小曲面也能生成至少一行瓦片，大曲面末行不再因越界被整行丢弃。
+        double tileLen = Math.min(vLen, ch / (1.0 - overlap));
         double taper = Math.max(0.1, Math.min(1.0, shingleTaper));
         double stagger = Math.max(0.0, Math.min(1.0, shingleStagger));
         for (int r = 0; r < rows; r++) {
             double vBottom = r * ch;
-            double vTop = vBottom + tileLen;
+            double vTop = Math.min(vLen, vBottom + tileLen);
             double rowShift = ((r & 1) == 1 ? stagger * cw : 0.0);
             for (int col = -1; col <= cols; col++) {
                 double u0 = col * cw + rowShift;
@@ -1396,7 +1775,12 @@ public class ModellingMeshEngine {
                 for (int k = 0; k < 4; k++) {
                     double gu = world[k][0] / su;
                     double gv = world[k][1] / sv;
-                    if (gu < 0.0 || gu > w - 1.0 || gv < 0.0 || gv > h - 1.0) { ok = false; break; }
+                    // 允许 1e-9 的边界舍入误差：旋转面等非均匀采样的 sv（平均段长）使
+                    // vLen/sv 在浮点上可能略大于 h-1，否则整块小曲面瓦片会因 1 ulp 被丢弃。
+                    if (gu < -1.0e-9 || gu > w - 1.0 + 1.0e-9 || gv < -1.0e-9 || gv > h - 1.0 + 1.0e-9) {
+                        ok = false;
+                        break;
+                    }
                     grid[k][0] = gu;
                     grid[k][1] = gv;
                 }
@@ -1931,6 +2315,8 @@ public class ModellingMeshEngine {
             return;
         }
         if (styleWave) applySolidWave(topVerts, topFaces, null);
+        sheetVerts = topVerts.toArray(new Point3d[0]);
+        sheetFaces = topFaces.toArray(new int[0][]);
         Vec3[] nml = null;
         if (thickenAlongNormal) {
             if (com.theorem.ide.TheoremConfig.isUnifiedNormals()) {

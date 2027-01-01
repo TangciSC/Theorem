@@ -59,8 +59,10 @@ public final class AxiomRenderCompat {
     public static final int SLOT_WIREFRAME_THROUGH = SLOT_COUNT;
     /** 运行工具叠加层（忽略深度）的第二个槽位（{@code RunTool} 使用）。 */
     public static final int SLOT_RUN_LINES_THROUGH = SLOT_COUNT + 1;
+    /** 动态布料线框（每帧重建 LINES 几何；与粗线网格缓存互不干扰）。 */
+    public static final int SLOT_CLOTH_LINES = SLOT_COUNT + 2;
 
-    private static final int SLOT_TOTAL = SLOT_COUNT + 2;
+    private static final int SLOT_TOTAL = SLOT_COUNT + 3;
 
     private static final ThreadLocal<AxiomVertexData[]> SLOTS =
         ThreadLocal.withInitial(() -> {

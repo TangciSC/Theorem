@@ -1,0 +1,18 @@
+[package]
+name = "cloth_gpu"
+version = "0.1.0"
+edition = "2021"
+
+# GPU 布料求解后端（wgpu compute）：
+# - 场景（约束/三角面/逆质量）静态上传，按拓扑哈希缓存会话；
+# - 每个固定步在 GPU 上连续执行全部子步（图着色 Gauss-Seidel 约束投影 +
+#   顶点/三角面世界接触 + 固定接触轮次），只做一次上传/一次读回；
+# - 小规模/失败/后端不可用时由上层自动回退 physics_lib CPU 求解。
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+physics_lib = { path = "../physics_lib" }
+wgpu = "24"
+pollster = "0.4"
+bytemuck = "1"

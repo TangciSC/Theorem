@@ -2,6 +2,7 @@ package com.theorem.ui;
 
 import com.theorem.i18n.I18n;
 import imgui.moulberry92.ImGui;
+import imgui.moulberry92.ImGuiViewport;
 import imgui.moulberry92.flag.ImGuiCond;
 import imgui.moulberry92.flag.ImGuiWindowFlags;
 
@@ -16,7 +17,9 @@ import imgui.moulberry92.flag.ImGuiWindowFlags;
  *   <li><b>Alpha 的 push/pop 配对放在 finally</b>：渲染途中抛异常也不会漏 pop。
  *       漏了的后果是整个界面永久半透明，且极难定位。</li>
  *   <li><b>尺寸记忆</b>：{@code setNextWindowSize} 用 {@code FirstUseEver}，
- *       用户拖过的尺寸在重开时保留。传 0 表示不设（由内容决定）。</li>
+ *       用户拖过的尺寸在重开时保留。传 0 表示不设（由内容决定）。
+ *       若历史记录超出当前视口（例如 1209×783 被带到 856×519 的窗口），Begin 后由
+ *       {@link #clampWindowToViewport()} 只在越界时夹回视口工作区，正常记忆不受影响。</li>
  *   <li><b>标题与 ID 分离</b>：标题是本地化文本，会随语言变化；
  *       若不显式引入 {@code ###id}，ImGui 会用标题当窗口 ID ——
  *       于是**切换语言后窗口的位置/尺寸记忆全部丢失**（表现为"换个语言窗口就跑回中间"）。
@@ -90,6 +93,8 @@ public final class TheoremWindowScope {
             ImGui.end();                 // 折叠态也必须 end，否则窗口栈错乱
             return;
         }
+        // 历史 imgui.ini 里的超大尺寸/越界位置在小窗口下不会自动收敛：只在越界时夹取。
+        clampWindowToViewport();
 
         // 主题作用域：没人压过才自己压（幂等最外层），并记录是否由本方法压入。
         // 不能无条件压 —— 若上层已压，重复压会让样式栈多出一层、pop 数量错位。
@@ -108,6 +113,54 @@ public final class TheoremWindowScope {
             if (alphaPushed) TheoremAnim.popAlpha();
             if (pushedTheme) TheoremTheme.popScoped();
             ImGui.end();
+        }
+    }
+
+    /**
+     * Begin 成功之后调用：只在窗口尺寸/位置超出当前视口工作区时夹取。
+     *
+     * <p>背景：Axiom 的 ImGui 用 ini 记忆窗口布局；历史记录（如 1209×783）在 856×519
+     * 窗口下不会被 ImGui 自动缩回，导致右侧/底部裁切。这里不覆盖用户的正常尺寸——只有
+     * 越界才 SetWindowSize/SetWindowPos；工作区缺失（Work 尺寸无效）时退回 DisplaySize。
+     * 保留窗口自身的最小尺寸约束（SetWindowSize 会经过 SizeConstraint），若视口比最小尺寸
+     * 还小则物理上无法完全放入，交由滚动处理。
+     */
+    public static void clampWindowToViewport() {
+        ImGuiViewport vp = ImGui.getWindowViewport();
+        if (vp == null) return;
+        float workX = vp.getWorkPosX();
+        float workY = vp.getWorkPosY();
+        float workW = vp.getWorkSizeX();
+        float workH = vp.getWorkSizeY();
+        if (!(workW > 1f && workH > 1f)) {
+            workX = 0f;
+            workY = 0f;
+            workW = ImGui.getIO().getDisplaySizeX();
+            workH = ImGui.getIO().getDisplaySizeY();
+        }
+        if (!(workW > 1f && workH > 1f)) return;
+        final float margin = 2f;
+        float availW = Math.max(1f, workW - 2f * margin);
+        float availH = Math.max(1f, workH - 2f * margin);
+        float posX = ImGui.getWindowPosX();
+        float posY = ImGui.getWindowPosY();
+        float sizeX = ImGui.getWindowSizeX();
+        float sizeY = ImGui.getWindowSizeY();
+        if (!(sizeX > 0f && sizeY > 0f)) return;
+
+        float w = Math.min(sizeX, availW);
+        float h = Math.min(sizeY, availH);
+        if (w < sizeX - 0.5f || h < sizeY - 0.5f) {
+            ImGui.setWindowSize(w, h);
+            sizeX = ImGui.getWindowSizeX(); // 可能被窗口最小尺寸约束放大
+            sizeY = ImGui.getWindowSizeY();
+        }
+        float minX = workX + margin;
+        float minY = workY + margin;
+        float x = Math.min(Math.max(posX, minX), Math.max(minX, workX + workW - margin - sizeX));
+        float y = Math.min(Math.max(posY, minY), Math.max(minY, workY + workH - margin - sizeY));
+        if (Math.abs(x - posX) > 0.5f || Math.abs(y - posY) > 0.5f) {
+            ImGui.setWindowPos(x, y);
         }
     }
 

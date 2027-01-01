@@ -47,18 +47,34 @@ public final class CurveMath {
         return bezierCurve(intermediate, u);
     }
 
-    /** 曲面中心与四角平均的距离，用于自适应细分判据。 */
+    /**
+     * 自适应细分的曲面弯曲代理：5×5 参数采样上，曲面点到“四角双线性基准”的最大偏移。
+     * 旧实现只比较中心与四角平均（鞍形/对称波浪会相互抵消）；3×3 采样仍会漏检两周期
+     * 对称波 sin(2πu)·sin(2πv)（0, 0.5, 1 上恒为 0）。5×5 采样（步长 0.25）可捕获该
+     * 频率，同时仍沿边界与控制方向检测曲率。
+     */
     public static double maxCurvature(List<List<Vec3>> ctrl) {
-        Vec3 mid = bezierSurface(ctrl, 0.5, 0.5);
-        Vec3 cornerAvg = bezierSurface(ctrl, 0.0, 0.0)
-            .add(bezierSurface(ctrl, 1.0, 0.0))
-            .add(bezierSurface(ctrl, 0.0, 1.0))
-            .add(bezierSurface(ctrl, 1.0, 1.0))
-            .scale(0.25);
-        double dx = mid.x - cornerAvg.x;
-        double dy = mid.y - cornerAvg.y;
-        double dz = mid.z - cornerAvg.z;
-        return Math.sqrt(dx * dx + dy * dy + dz * dz);
+        Vec3 p00 = bezierSurface(ctrl, 0.0, 0.0);
+        Vec3 p10 = bezierSurface(ctrl, 1.0, 0.0);
+        Vec3 p01 = bezierSurface(ctrl, 0.0, 1.0);
+        Vec3 p11 = bezierSurface(ctrl, 1.0, 1.0);
+        double worst = 0.0;
+        for (int ui = 0; ui <= 4; ui++) {
+            double u = ui * 0.25;
+            for (int vi = 0; vi <= 4; vi++) {
+                double v = vi * 0.25;
+                Vec3 surface = bezierSurface(ctrl, u, v);
+                Vec3 bilerp = p00.scale((1.0 - u) * (1.0 - v))
+                    .add(p10.scale(u * (1.0 - v)))
+                    .add(p01.scale((1.0 - u) * v))
+                    .add(p11.scale(u * v));
+                double dx = surface.x - bilerp.x;
+                double dy = surface.y - bilerp.y;
+                double dz = surface.z - bilerp.z;
+                worst = Math.max(worst, Math.sqrt(dx * dx + dy * dy + dz * dz));
+            }
+        }
+        return worst;
     }
 
     /** 曲面四分之一细分结果。 */
