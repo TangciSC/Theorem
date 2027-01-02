@@ -220,6 +220,7 @@ dependencies = [
  "aetherflow_lib",
  "cloth_gpu",
  "color_lib",
+ "fluid_gpu",
  "magnet_lib",
  "metaball_lib",
  "noise_lib",
@@ -229,6 +230,15 @@ dependencies = [
  "voxel_gpu",
  "voxel_lib",
  "voxelshader_lib",
+]
+
+[[package]]
+name = "fluid_gpu"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "pollster",
+ "wgpu",
 ]
 
 [[package]]

@@ -77,6 +77,12 @@ public class TheoremClient implements ClientModInitializer {
             Identifier.fromNamespaceAndPath("theorem", "ortho_gizmo"),
             (context, tickCounter) -> OrthoGizmoHud.render(context, Minecraft.getInstance().font));
 
+        // 流体自定义渲染管线：在资源/着色器重载前注册，供渲染器预编译。
+        try {
+            com.theorem.fluid.FluidRenderer.registerPipelines();
+        } catch (Throwable t) {
+            System.out.println("[Theorem] FluidRenderer pipeline registration failed: " + t);
+        }
         ToolRegistry.registerAll();
 
         // 场景时间轴：注册帧变化监听（拖动播放头 → 消费者按需重算）。

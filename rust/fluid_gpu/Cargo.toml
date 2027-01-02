@@ -1,0 +1,17 @@
+[package]
+name = "fluid_gpu"
+version = "0.1.0"
+edition = "2021"
+
+# GPU 流体求解后端（wgpu compute）：3D MAC 网格 PIC/FLIP 粒子-网格混合:
+# - P2G 用 16.16 定点整数 atomicAdd（WGSL 无 f32 原子）；
+# - 压力投影 red-black SOR，世界/地形障碍按网格体素化；
+# - 一次提交连续执行全部子步；粒子位置/速度可回读给渲染/FFI；
+# - 独立 wgpu 设备（与 cloth_gpu 相同的后端选择与环境变量风格）。
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+wgpu = "24"
+pollster = "0.4"
+bytemuck = "1"

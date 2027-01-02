@@ -33,6 +33,7 @@
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 mod color;
+mod fluid;
 mod mesh;
 mod metaball;
 mod misc;
@@ -40,6 +41,7 @@ mod noise;
 mod physics;
 
 pub use color::*;
+pub use fluid::*;
 pub use mesh::*;
 pub use metaball::*;
 pub use misc::*;

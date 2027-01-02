@@ -15,6 +15,9 @@ import com.github.quickhull3d.QuickHull3D;
 
 import com.theorem.i18n.I18n;
 import com.theorem.ide.TheoremConfig;
+import com.theorem.fluid.FluidBinding;
+import com.theorem.fluid.FluidRenderer;
+import com.theorem.fluid.FluidScene;
 import com.theorem.physics.ClothScene;
 import com.theorem.physics.PhysicsBinding;
 import com.theorem.tools.shared.CurveMath;
@@ -24,6 +27,7 @@ import com.theorem.tools.shared.VoxelizationHelper;
 
 import com.theorem.ui.ImGuiSafe;
 import imgui.moulberry92.ImGui;
+import imgui.moulberry92.flag.ImGuiCol;
 
 import net.minecraft.client.Minecraft;
 import net.minecraft.nbt.CompoundTag;
@@ -83,6 +87,54 @@ public class ModellingTool extends AbstractVoxelTool {
     private static final float CLOTH_COLOR_R = 0.32f;
     private static final float CLOTH_COLOR_G = 0.78f;
     private static final float CLOTH_COLOR_B = 0.95f;
+
+    // ---- 流体模拟（wgpu FLIP；运行状态不持久化，参数随设置/预设保存）----
+    /** 流体控制页是否打开；与布料页互斥，打开期间用独立页面替换建模面板。 */
+    private boolean fluidPageOpen = false;
+    private FluidScene fluidScene = null;
+    private String fluidError = null;
+    /** 场景所属客户端世界；换世界/重连后首次渲染或显示面板时释放旧场景（避免旧坐标/旧 GPU 会话）。 */
+    private net.minecraft.client.multiplayer.ClientLevel fluidWorld = null;
+    /** 运行中修改了域/预设/世界方块/分辨率：参数已写入字段，需重置场景后生效。 */
+    private boolean fluidNeedsRebuild = false;
+    /** 当前场景中心（运行时坐标，不写 NBT）；重置保持中心，重新开始按玩家站位重新定位。 */
+    private double fluidCenterX = 0.0, fluidCenterY = 64.0, fluidCenterZ = 0.0;
+    private boolean fluidHasCenter = false;
+    // 可持久化流体参数（NBT 键 fluid*；旧存档缺键用默认值）。
+    private FluidScene.Preset fluidPreset = FluidScene.Preset.POOL;
+    private float fluidWidth = 16f;
+    private float fluidHeight = 12f;
+    private float fluidDepth = 12f;
+    private float fluidCellSize = 0.20f;
+    /** 独立的流区域：相对域最小角的偏移与尺寸（格/米）。修改域不会自动改写这里。 */
+    private float fluidFlowMinX = FLUID_POOL_DEFAULT_FLOW.minX();
+    private float fluidFlowMinY = FLUID_POOL_DEFAULT_FLOW.minY();
+    private float fluidFlowMinZ = FLUID_POOL_DEFAULT_FLOW.minZ();
+    private float fluidFlowWidth = FLUID_POOL_DEFAULT_FLOW.width();
+    private float fluidFlowHeight = FLUID_POOL_DEFAULT_FLOW.height();
+    private float fluidFlowDepth = FLUID_POOL_DEFAULT_FLOW.depth();
+    /** 烘焙（录制）帧数，含当前帧；实际上限由 FluidScene 的烘焙内存预算决定。 */
+    private int fluidBakeFrames = 180;
+    private boolean fluidUseWorldBoxes = false;
+    private float fluidGravity = 9.81f;
+    private float fluidWindX = 0f;
+    private float fluidWindY = 0f;
+    private float fluidWindZ = 0f;
+    private float fluidViscosity = 0f;
+    private float fluidFlipRatio = 0.97f;
+    private int fluidIterations = 32;
+    private float fluidSorOmega = 1.7f;
+    private float fluidDensityCorrection = 0.25f;
+    private float fluidMaxSpeed = 20f;
+    private int fluidSubsteps = 2;
+    private float fluidFoamThreshold = 3.5f;
+    private float fluidFoamGain = 0.10f;
+    private float fluidFoamDecay = 0.90f;
+    private static final float FLUID_WIND_LIMIT = 10f;
+    private static final int FLUID_BAKE_FRAMES_DEFAULT = 180;
+    /** 与 FluidScene v21 默认 POOL 场景逐位一致的默认流区域；UI 新实例的初始值。 */
+    private static final FluidScene.FlowRegion FLUID_POOL_DEFAULT_FLOW =
+        FluidScene.defaultFlowRegion(FluidScene.Preset.POOL, 16f, 12f, 12f, 0.20f);
 
     private final ToolPresetWidget presetWidget = new ToolPresetWidget("modelling",
         tag -> { loadSettings(tag); },
@@ -154,6 +206,34 @@ public class ModellingTool extends AbstractVoxelTool {
         tag.putBoolean("clothSelfCollision", clothSelfCollision);
         tag.putFloat("clothSelfFriction", clothSelfFriction);
         tag.putBoolean("clothGpu", clothGpu);
+        // 流体模拟参数（运行态场景/粒子/中心/暂停不持久化；预设只保存静态参数）
+        tag.putInt("fluidPreset", fluidPreset.ordinal());
+        tag.putFloat("fluidWidth", fluidWidth);
+        tag.putFloat("fluidHeight", fluidHeight);
+        tag.putFloat("fluidDepth", fluidDepth);
+        tag.putFloat("fluidCellSize", fluidCellSize);
+        tag.putFloat("fluidFlowMinX", fluidFlowMinX);
+        tag.putFloat("fluidFlowMinY", fluidFlowMinY);
+        tag.putFloat("fluidFlowMinZ", fluidFlowMinZ);
+        tag.putFloat("fluidFlowWidth", fluidFlowWidth);
+        tag.putFloat("fluidFlowHeight", fluidFlowHeight);
+        tag.putFloat("fluidFlowDepth", fluidFlowDepth);
+        tag.putInt("fluidBakeFrames", fluidBakeFrames);
+        tag.putBoolean("fluidUseWorldBoxes", fluidUseWorldBoxes);
+        tag.putFloat("fluidGravity", fluidGravity);
+        tag.putFloat("fluidWindX", fluidWindX);
+        tag.putFloat("fluidWindY", fluidWindY);
+        tag.putFloat("fluidWindZ", fluidWindZ);
+        tag.putFloat("fluidViscosity", fluidViscosity);
+        tag.putFloat("fluidFlipRatio", fluidFlipRatio);
+        tag.putInt("fluidIterations", fluidIterations);
+        tag.putFloat("fluidSorOmega", fluidSorOmega);
+        tag.putFloat("fluidDensityCorrection", fluidDensityCorrection);
+        tag.putFloat("fluidMaxSpeed", fluidMaxSpeed);
+        tag.putInt("fluidSubsteps", fluidSubsteps);
+        tag.putFloat("fluidFoamThreshold", fluidFoamThreshold);
+        tag.putFloat("fluidFoamGain", fluidFoamGain);
+        tag.putFloat("fluidFoamDecay", fluidFoamDecay);
     }
     @Override public void loadSettings(CompoundTag tag) {
         loadCommonSettings(tag);
@@ -231,14 +311,61 @@ public class ModellingTool extends AbstractVoxelTool {
         clothSelfCollision = tag.getBooleanOr("clothSelfCollision", false);
         clothSelfFriction = Math.max(0f, Math.min(1f, tag.getFloatOr("clothSelfFriction", 0.35f)));
         clothGpu = tag.getBooleanOr("clothGpu", true);
+        // 流体参数：缺失键用默认值，读取后逐项 clamp（NaN/Inf 回退默认值）。
+        fluidPreset = fluidPresetFromOrdinal(tag.getIntOr("fluidPreset", 0));
+        fluidWidth = fluidPositive(tag.getFloatOr("fluidWidth", 16f), 16f);
+        fluidHeight = fluidPositive(tag.getFloatOr("fluidHeight", 12f), 12f);
+        fluidDepth = fluidPositive(tag.getFloatOr("fluidDepth", 12f), 12f);
+        fluidCellSize = fluidPositive(tag.getFloatOr("fluidCellSize", 0.20f), 0.20f);
+        // 旧 NBT 没有流区域键：以旧版“域/预设推导种子”的公式作为缺省，保证旧存档行为不变。
+        FluidScene.FlowRegion flowDefault;
+        try {
+            flowDefault = FluidScene.defaultFlowRegion(
+                fluidPreset, fluidWidth, fluidHeight, fluidDepth, fluidCellSize);
+        } catch (IllegalArgumentException e) {
+            flowDefault = FLUID_POOL_DEFAULT_FLOW;
+        }
+        fluidFlowMinX = fluidNonNegative(tag.getFloatOr("fluidFlowMinX", flowDefault.minX()), flowDefault.minX());
+        fluidFlowMinY = fluidNonNegative(tag.getFloatOr("fluidFlowMinY", flowDefault.minY()), flowDefault.minY());
+        fluidFlowMinZ = fluidNonNegative(tag.getFloatOr("fluidFlowMinZ", flowDefault.minZ()), flowDefault.minZ());
+        fluidFlowWidth = fluidPositive(tag.getFloatOr("fluidFlowWidth", flowDefault.width()), flowDefault.width());
+        fluidFlowHeight = fluidPositive(tag.getFloatOr("fluidFlowHeight", flowDefault.height()), flowDefault.height());
+        fluidFlowDepth = fluidPositive(tag.getFloatOr("fluidFlowDepth", flowDefault.depth()), flowDefault.depth());
+        fluidBakeFrames = Math.max(1, tag.getIntOr("fluidBakeFrames", FLUID_BAKE_FRAMES_DEFAULT));
+        fluidUseWorldBoxes = tag.getBooleanOr("fluidUseWorldBoxes", false);
+        fluidGravity = fluidClamp(tag.getFloatOr("fluidGravity", 9.81f), 0f, 30f, 9.81f);
+        fluidWindX = fluidClamp(tag.getFloatOr("fluidWindX", 0f), -FLUID_WIND_LIMIT, FLUID_WIND_LIMIT, 0f);
+        fluidWindY = fluidClamp(tag.getFloatOr("fluidWindY", 0f), -FLUID_WIND_LIMIT, FLUID_WIND_LIMIT, 0f);
+        fluidWindZ = fluidClamp(tag.getFloatOr("fluidWindZ", 0f), -FLUID_WIND_LIMIT, FLUID_WIND_LIMIT, 0f);
+        fluidViscosity = fluidClamp(tag.getFloatOr("fluidViscosity", 0f), 0f, 2f, 0f);
+        fluidFlipRatio = fluidClamp(tag.getFloatOr("fluidFlipRatio", 0.97f), 0f, 1f, 0.97f);
+        fluidIterations = Math.max(10, Math.min(120, tag.getIntOr("fluidIterations", 32)));
+        fluidSorOmega = fluidClamp(tag.getFloatOr("fluidSorOmega", 1.7f), 1.0f, 1.95f, 1.7f);
+        fluidDensityCorrection = fluidClamp(tag.getFloatOr("fluidDensityCorrection", 0.25f), 0f, 1f, 0.25f);
+        fluidMaxSpeed = fluidClamp(tag.getFloatOr("fluidMaxSpeed", 20f), 5f, 40f, 20f);
+        fluidSubsteps = Math.max(1, Math.min(4, tag.getIntOr("fluidSubsteps", 2)));
+        fluidFoamThreshold = fluidClamp(tag.getFloatOr("fluidFoamThreshold", 3.5f), 0f, 10f, 3.5f);
+        fluidFoamGain = fluidClamp(tag.getFloatOr("fluidFoamGain", 0.10f), 0f, 1f, 0.10f);
+        fluidFoamDecay = fluidClamp(tag.getFloatOr("fluidFoamDecay", 0.90f), 0f, 1f, 0.90f);
+        if (fluidScene != null) fluidNeedsRebuild = true;
     }
 
     @Override
     public void render(AxiomWorldRenderContext ctx) {
         discardFrozenIfWorldChanged();
+        discardFluidIfWorldChanged();
         if (engine.hasFrozenCloth()) {
             // 固定后的布料是静态工作网格：只画线框预览，不显示控制点/射线高亮。
             drawWireframe(ctx);
+            return;
+        }
+        if (fluidPageOpen) {
+            if (fluidScene != null) {
+                renderFluid(ctx);
+            } else {
+                updateGizmoPositions(ctx);
+                drawWireframe(ctx);
+            }
             return;
         }
         if (clothPageOpen) {
@@ -360,6 +487,15 @@ public class ModellingTool extends AbstractVoxelTool {
     private void closeClothPage() {
         stopCloth();
         clothPageOpen = false;
+    }
+
+    /** 进入布料控制页；与流体页互斥（切页前释放另一页的运行态，避免双重模拟）。 */
+    private void openClothPage() {
+        if (fluidPageOpen || fluidScene != null) closeFluidPage();
+        clothPageOpen = true;
+        clothError = null;
+        engine.forceComputeMesh();
+        syncMeshCache();
     }
 
     /**
@@ -526,6 +662,730 @@ public class ModellingTool extends AbstractVoxelTool {
         };
     }
 
+    // ==================== 流体模拟（wgpu FLIP） ====================
+
+    /** 进入流体控制页；与布料页互斥（切页前关闭并释放布料运行态，避免双重模拟）。 */
+    private void openFluidPage() {
+        if (engine.hasFrozenCloth()) return;
+        if (clothPageOpen || clothScene != null) closeClothPage();
+        fluidPageOpen = true;
+        fluidError = null;
+        fluidNeedsRebuild = false;
+        engine.forceComputeMesh();
+        syncMeshCache();
+    }
+
+    /** 退出流体控制页并释放场景/错误；不修改控制点、网格设置或世界。 */
+    private void closeFluidPage() {
+        stopFluid();
+        fluidPageOpen = false;
+    }
+
+    /** 只释放运行时场景（保留页面错误/重建标记），可重复调用。 */
+    private void disposeFluidScene() {
+        if (fluidScene != null) {
+            try {
+                fluidScene.dispose();
+            } catch (Throwable ignored) {
+                // dispose 约定幂等；原生释放失败也不能让工具/渲染循环崩溃。
+            }
+            fluidScene = null;
+        }
+        fluidWorld = null;
+    }
+
+    /** 用户点击「结束模拟」：释放场景并清掉错误与重建提示，页面保留。 */
+    private void stopFluid() {
+        disposeFluidScene();
+        fluidError = null;
+        fluidNeedsRebuild = false;
+        fluidHasCenter = false;
+    }
+
+    /** 原生库可能缺符号或类初始化失败（LinkageError）；任何情况下都返回 false 而不是抛出。 */
+    private static boolean isFluidNativeAvailable() {
+        try {
+            return FluidBinding.isAvailable();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static float fluidClamp(float v, float lo, float hi, float def) {
+        if (!Float.isFinite(v)) return def;
+        return Math.max(lo, Math.min(hi, v));
+    }
+
+    private static float fluidPositive(float v, float def) {
+        return Float.isFinite(v) && v > 0f ? v : def;
+    }
+
+    private static float fluidNonNegative(float v, float def) {
+        return Float.isFinite(v) && v >= 0f ? v : def;
+    }
+
+    private FluidScene.FlowRegion currentFluidFlow() {
+        return new FluidScene.FlowRegion(fluidFlowMinX, fluidFlowMinY, fluidFlowMinZ,
+            fluidFlowWidth, fluidFlowHeight, fluidFlowDepth);
+    }
+
+    /** 只重置流区域为该预设在当前域/格子尺寸下的默认布局；不会改动域参数。 */
+    private boolean resetFluidFlowToPresetDefault() {
+        try {
+            FluidScene.FlowRegion flow = FluidScene.defaultFlowRegion(fluidPreset,
+                fluidPositive(fluidWidth, 16f),
+                fluidPositive(fluidHeight, 12f),
+                fluidPositive(fluidDepth, 12f),
+                fluidPositive(fluidCellSize, 0.20f));
+            fluidFlowMinX = flow.minX();
+            fluidFlowMinY = flow.minY();
+            fluidFlowMinZ = flow.minZ();
+            fluidFlowWidth = flow.width();
+            fluidFlowHeight = flow.height();
+            fluidFlowDepth = flow.depth();
+            return true;
+        } catch (IllegalArgumentException e) {
+            fluidError = I18n.get("tool.modelling.fluid_invalid_grid");
+            return false;
+        }
+    }
+
+    private static FluidScene.Preset fluidPresetFromOrdinal(int ordinal) {
+        FluidScene.Preset[] all = FluidScene.Preset.values();
+        return all[Math.max(0, Math.min(all.length - 1, ordinal))];
+    }
+
+    private static String fluidPresetName(FluidScene.Preset preset) {
+        return switch (preset) {
+            case POOL -> I18n.get("tool.modelling.fluid_preset_pool");
+            case DROP -> I18n.get("tool.modelling.fluid_preset_drop");
+            case DAM -> I18n.get("tool.modelling.fluid_preset_dam");
+        };
+    }
+
+    private static String fluidPresetHint(FluidScene.Preset preset) {
+        return switch (preset) {
+            case POOL -> I18n.get("tool.modelling.fluid_preset_hint_pool");
+            case DROP -> I18n.get("tool.modelling.fluid_preset_hint_drop");
+            case DAM -> I18n.get("tool.modelling.fluid_preset_hint_dam");
+        };
+    }
+
+    /**
+     * 默认域中心：水平放在玩家视线正前方（域深一半 + 3 格），域底位于脚下 0.5 格、竖直居中。
+     * 垂直向下/向上看时改用玩家朝向（yaw）的水平分量，避免正上方看不到域。
+     */
+    private double[] computeFluidCenter() {
+        float h = fluidPositive(fluidHeight, 12f);
+        float d = fluidPositive(fluidDepth, 12f);
+        try {
+            Minecraft mc = Minecraft.getInstance();
+            var player = mc != null ? mc.player : null;
+            if (player != null) {
+                Vec3 look = player.getLookAngle();
+                double hx = look.x;
+                double hz = look.z;
+                double len = Math.sqrt(hx * hx + hz * hz);
+                if (len < 1.0e-4) {
+                    double yaw = Math.toRadians(player.getYRot());
+                    hx = -Math.sin(yaw);
+                    hz = Math.cos(yaw);
+                    len = 1.0;
+                }
+                hx /= len;
+                hz /= len;
+                double distance = d * 0.5 + 3.0;
+                return new double[]{
+                    player.getX() + hx * distance,
+                    player.getY() - 0.5 + h * 0.5,
+                    player.getZ() + hz * distance
+                };
+            }
+        } catch (Throwable ignored) {
+            // 非游戏环境回退到固定中心，保证探针/无玩家场景不崩溃。
+        }
+        return new double[]{0.5, 64.0 - 0.5 + h * 0.5, 0.5};
+    }
+
+    /** 与 FluidScene 构造一致的网格取整（仅用于开始前预览/可表示性预检）；不可表示时返回 null。 */
+    private int[] plannedFluidGrid() {
+        float cell = fluidPositive(fluidCellSize, 0.20f);
+        int nx = FluidScene.gridDimension(fluidWidth, cell);
+        int ny = FluidScene.gridDimension(fluidHeight, cell);
+        int nz = FluidScene.gridDimension(fluidDepth, cell);
+        if (nx < 0 || ny < 0 || nz < 0) return null;
+        long cells = FluidScene.gridCells(nx, ny, nz);
+        long nodes = FluidScene.gridNodes(nx, ny, nz);
+        if (cells < 0L || nodes < 0L || nodes > 0xFFFF_FFFFL) return null;
+        return new int[]{nx, ny, nz};
+    }
+
+    /** 与 FluidScene 构造一致的网格取整后的实际域尺寸（米）；网格不可表示/尺寸溢出时返回 null。 */
+    private float[] plannedFluidExtents() {
+        int[] grid = plannedFluidGrid();
+        if (grid == null) return null;
+        float cell = fluidPositive(fluidCellSize, 0.20f);
+        float ex = grid[0] * cell, ey = grid[1] * cell, ez = grid[2] * cell;
+        if (!(Float.isFinite(ex) && Float.isFinite(ey) && Float.isFinite(ez))) return null;
+        return new float[]{ex, ey, ez};
+    }
+
+    /** 把字段中的动力学/求解参数下发给场景（每帧调用安全，原生层会再次 clamp）。 */
+    private void applyFluidParams(FluidScene scene) {
+        scene.configure(fluidGravity, fluidWindX, fluidWindY, fluidWindZ, fluidViscosity, fluidFlipRatio,
+            fluidIterations, fluidSorOmega, fluidDensityCorrection, fluidMaxSpeed, fluidSubsteps,
+            fluidFoamThreshold, fluidFoamGain, fluidFoamDecay);
+    }
+
+    /** 用当前字段（重新）创建 FluidScene；recenter=true 时按玩家当前站位/朝向重新放置域中心。 */
+    private void startFluid(boolean recenter) {
+        fluidError = null;
+        disposeFluidScene();
+        fluidNeedsRebuild = false;
+        if (!isFluidNativeAvailable()) {
+            fluidError = I18n.get("tool.modelling.fluid_unavailable");
+            return;
+        }
+        int[] grid = plannedFluidGrid();
+        float[] plannedExtents = plannedFluidExtents();
+        if (grid == null || plannedExtents == null) {
+            fluidError = I18n.get("tool.modelling.fluid_invalid_grid");
+            return;
+        }
+        FluidScene.FlowRegion flow = currentFluidFlow();
+        if (!FluidScene.flowFitsDomain(fluidPreset, plannedExtents, flow)) {
+            fluidError = I18n.get("tool.modelling.fluid_flow_outside_hint");
+            return;
+        }
+        FluidScene created = null;
+        try {
+            if (recenter || !fluidHasCenter) {
+                double[] center = computeFluidCenter();
+                fluidCenterX = center[0];
+                fluidCenterY = center[1];
+                fluidCenterZ = center[2];
+                fluidHasCenter = true;
+            }
+            net.minecraft.client.multiplayer.ClientLevel level = clientLevelOrNull();
+            created = new FluidScene(level, fluidCenterX, fluidCenterY, fluidCenterZ,
+                fluidPositive(fluidWidth, 16f),
+                fluidPositive(fluidHeight, 12f),
+                fluidPositive(fluidDepth, 12f),
+                fluidPositive(fluidCellSize, 0.20f),
+                fluidPreset, fluidUseWorldBoxes, flow);
+            applyFluidParams(created);
+            fluidScene = created;
+            fluidWorld = level;
+            fluidNeedsRebuild = false;
+        } catch (Throwable t) {
+            if (created != null) {
+                try {
+                    created.dispose();
+                } catch (Throwable ignored) {
+                    // 构造期间已创建会话但后续失败：尽量释放，错误仍按本地化方式显示。
+                }
+            }
+            disposeFluidScene();
+            String msg = t.getMessage() != null ? t.getMessage() : t.toString();
+            if (msg.contains("flow region")) {
+                fluidError = I18n.get("tool.modelling.fluid_flow_outside_hint")
+                    + "\n" + I18n.get("tool.modelling.fluid_error", msg);
+            } else if (msg.contains("grid") || msg.contains("particle count") || msg.contains("buffer capacity")
+                || msg.contains("out of memory") || msg.contains("domain/resolution")
+                || msg.contains("index range") || msg.contains("allocation")) {
+                fluidError = I18n.get("tool.modelling.fluid_invalid_grid")
+                    + "\n" + I18n.get("tool.modelling.fluid_error", msg);
+            } else {
+                fluidError = I18n.get("tool.modelling.fluid_error", msg);
+            }
+        }
+    }
+
+    /** 重置流体模拟：保留用户手动暂停（失败场景不保留暂停），重新查询世界方块并保持域中心。 */
+    private void rebuildFluid() {
+        boolean wasPaused = fluidScene != null && fluidScene.isPaused() && !fluidScene.isFailed();
+        startFluid(false);
+        if (wasPaused && fluidScene != null) fluidScene.setPaused(true);
+    }
+
+    /**
+     * 流体运行时的渲染：暂停不步进但继续绘制最后一帧；每帧下发参数；失败释放场景并本地化报错。
+     * 渲染器本身不推进模拟，因此 advanceRender 只在这里调用（紧凑回读 + 水花粒子路径）。
+     */
+    private void renderFluid(AxiomWorldRenderContext ctx) {
+        FluidScene scene = fluidScene;
+        if (scene == null) return;
+        try {
+            if (!scene.isFailed()) {
+                applyFluidParams(scene);
+                if (!scene.isPaused()) scene.advanceRender(clientLevelOrNull());
+            }
+            if (scene.isFailed()) {
+                String msg = scene.getLastError();
+                disposeFluidScene();
+                fluidNeedsRebuild = false;
+                fluidError = I18n.get("tool.modelling.fluid_error",
+                    msg != null ? msg : "unknown");
+                return;
+            }
+            FluidRenderer.render(ctx, scene);
+        } catch (Throwable t) {
+            String msg = t.getMessage() != null ? t.getMessage() : t.toString();
+            disposeFluidScene();
+            fluidNeedsRebuild = false;
+            fluidError = I18n.get("tool.modelling.fluid_error", msg);
+        }
+    }
+
+    /** 换世界/重连后释放旧世界的流体场景并退出控制页（避免旧坐标/旧 GPU 会话写入新世界）。 */
+    private void discardFluidIfWorldChanged() {
+        if (fluidScene == null) {
+            fluidWorld = null;
+            return;
+        }
+        net.minecraft.client.multiplayer.ClientLevel level = clientLevelOrNull();
+        if (level != null && level == fluidWorld) return;
+        disposeFluidScene();
+        fluidNeedsRebuild = false;
+        fluidError = null;
+        fluidHasCenter = false;
+        fluidPageOpen = false;
+    }
+
+    private static final float FLUID_TEXT_ERROR_R = 0.96f;
+    private static final float FLUID_TEXT_ERROR_G = 0.42f;
+    private static final float FLUID_TEXT_ERROR_B = 0.42f;
+    private static final float FLUID_TEXT_WARN_R = 0.98f;
+    private static final float FLUID_TEXT_WARN_G = 0.76f;
+    private static final float FLUID_TEXT_WARN_B = 0.35f;
+    private static final float FLUID_TEXT_OK_R = 0.48f;
+    private static final float FLUID_TEXT_OK_G = 0.86f;
+    private static final float FLUID_TEXT_OK_B = 0.56f;
+
+    private static void fluidSection(String key) {
+        ImGui.separator();
+        ImGuiSafe.text(I18n.get(key));
+    }
+
+    private static void fluidNotice(float r, float g, float b, String text) {
+        ImGui.pushStyleColor(ImGuiCol.Text, r, g, b, 1.0f);
+        ImGuiSafe.textWrapped(text);
+        ImGui.popStyleColor();
+    }
+
+    /** 紧跟在控件后：悬停时显示本地化 tooltip（ImGuiSafe 已转义 %）。 */
+    private static void fluidTooltip(String key) {
+        if (ImGui.isItemHovered()) ImGuiSafe.setTooltip(I18n.get(key));
+    }
+
+    /**
+     * 流体控制页：结构与布料页一致——标题/说明置顶，操作区与状态紧随其后，
+     * 随后按「域与世界 / 流体区域定义 / 流体与外力 / 求解器 / 泡沫」分节；每项滑条带唯一 ## 后缀和 tooltip。
+     * 域、流区域、预设、世界方块或分辨率修改只打重建标记（避免拖滑条时每帧重建 GPU 会话），由重置按钮生效。
+     */
+    private void displayFluidPage() {
+        boolean available = isFluidNativeAvailable();
+        ImGuiSafe.text(I18n.get("tool.modelling.fluid_title"));
+        ImGuiSafe.textWrapped(I18n.get("tool.modelling.fluid_hint"));
+        int[] plannedGrid = plannedFluidGrid();
+        float[] plannedExtents = plannedFluidExtents();
+        boolean gridOk = plannedGrid != null && plannedExtents != null;
+        long plannedCells = gridOk ? FluidScene.gridCells(plannedGrid[0], plannedGrid[1], plannedGrid[2]) : 0L;
+        FluidScene.FlowRegion plannedFlow = currentFluidFlow();
+        boolean flowFits = gridOk && FluidScene.flowFitsDomain(fluidPreset, plannedExtents, plannedFlow);
+        boolean canBuild = gridOk && flowFits;
+
+        // ---- 运行控制：操作区置顶（错误、状态、开始/暂停/重置/结束、统计） ----
+        fluidSection("tool.modelling.fluid_run");
+        if (fluidError != null) {
+            fluidNotice(FLUID_TEXT_ERROR_R, FLUID_TEXT_ERROR_G, FLUID_TEXT_ERROR_B, fluidError);
+        }
+        FluidScene scene = fluidScene;
+        if (scene == null) {
+            if (!gridOk) {
+                fluidNotice(FLUID_TEXT_WARN_R, FLUID_TEXT_WARN_G, FLUID_TEXT_WARN_B,
+                    I18n.get("tool.modelling.fluid_invalid_grid"));
+            } else if (!flowFits) {
+                fluidNotice(FLUID_TEXT_WARN_R, FLUID_TEXT_WARN_G, FLUID_TEXT_WARN_B,
+                    I18n.get("tool.modelling.fluid_flow_outside_hint"));
+            }
+            ImGui.beginDisabled(!available || !canBuild);
+            if (ImGui.button(I18n.get("tool.modelling.fluid_start") + "##fluid_start")) startFluid(true);
+            ImGui.endDisabled();
+            fluidTooltip("tool.modelling.fluid_start_hint");
+            if (!available) {
+                ImGuiSafe.textWrapped(I18n.get("tool.modelling.fluid_unavailable"));
+            } else if (gridOk) {
+                ImGuiSafe.textWrapped(I18n.get("tool.modelling.fluid_stats_planned",
+                    plannedGrid[0], plannedGrid[1], plannedGrid[2], plannedCells));
+                if (flowFits) {
+                    ImGuiSafe.textWrapped(I18n.get("tool.modelling.fluid_stats_flow",
+                        plannedFlow.width(), plannedFlow.height(), plannedFlow.depth(),
+                        plannedFlow.minX(), plannedFlow.minY(), plannedFlow.minZ()));
+                }
+            }
+        } else {
+            boolean failed = scene.isFailed();
+            String state = I18n.get(failed
+                ? "tool.modelling.fluid_status.failed"
+                : (scene.isPaused()
+                    ? "tool.modelling.fluid_status.paused"
+                    : "tool.modelling.fluid_status.running"));
+            if (failed) {
+                fluidNotice(FLUID_TEXT_ERROR_R, FLUID_TEXT_ERROR_G, FLUID_TEXT_ERROR_B,
+                    I18n.get("tool.modelling.fluid_status", state));
+                fluidNotice(FLUID_TEXT_ERROR_R, FLUID_TEXT_ERROR_G, FLUID_TEXT_ERROR_B,
+                    I18n.get("tool.modelling.fluid_error", String.valueOf(scene.getLastError())));
+            } else if (scene.isPaused()) {
+                fluidNotice(FLUID_TEXT_WARN_R, FLUID_TEXT_WARN_G, FLUID_TEXT_WARN_B,
+                    I18n.get("tool.modelling.fluid_status", state));
+            } else {
+                fluidNotice(FLUID_TEXT_OK_R, FLUID_TEXT_OK_G, FLUID_TEXT_OK_B,
+                    I18n.get("tool.modelling.fluid_status", state));
+            }
+            if (!failed) {
+                String pauseLabel = I18n.get(scene.isPaused()
+                    ? "tool.modelling.fluid_resume" : "tool.modelling.fluid_pause") + "##fluid_pause";
+                if (ImGui.button(pauseLabel)) scene.setPaused(!scene.isPaused());
+                fluidTooltip("tool.modelling.fluid_pause_hint");
+                ImGui.sameLine();
+            }
+            ImGui.beginDisabled(!canBuild);
+            if (ImGui.button(I18n.get("tool.modelling.fluid_reset") + "##fluid_reset")) rebuildFluid();
+            ImGui.endDisabled();
+            fluidTooltip("tool.modelling.fluid_reset_hint");
+            ImGui.sameLine();
+            if (ImGui.button(I18n.get("tool.modelling.fluid_stop") + "##fluid_stop")) stopFluid();
+            fluidTooltip("tool.modelling.fluid_stop_hint");
+            // 重置/结束可能已替换或释放场景：后续统计只能用当前字段。
+            scene = fluidScene;
+            if (scene != null) {
+                ImGuiSafe.textWrapped(I18n.get("tool.modelling.fluid_stats",
+                    scene.nx, scene.ny, scene.nz, (long) scene.nx * scene.ny * scene.nz));
+                ImGuiSafe.textWrapped(I18n.get("tool.modelling.fluid_stats_particles",
+                    scene.particleCount, scene.cellSize));
+                ImGuiSafe.textWrapped(I18n.get("tool.modelling.fluid_stats_extent",
+                    scene.extents[0], scene.extents[1], scene.extents[2],
+                    scene.originX + scene.extents[0] * 0.5,
+                    scene.originY + scene.extents[1] * 0.5,
+                    scene.originZ + scene.extents[2] * 0.5));
+                ImGuiSafe.textWrapped(I18n.get("tool.modelling.fluid_stats_flow",
+                    scene.flow.width(), scene.flow.height(), scene.flow.depth(),
+                    scene.flow.minX(), scene.flow.minY(), scene.flow.minZ()));
+                ImGuiSafe.textWrapped(I18n.get("tool.modelling.fluid_stats_spray",
+                    scene.getSprayCount()));
+                if (fluidNeedsRebuild) {
+                    fluidNotice(FLUID_TEXT_WARN_R, FLUID_TEXT_WARN_G, FLUID_TEXT_WARN_B,
+                        I18n.get("tool.modelling.fluid_rebuild_hint"));
+                }
+            }
+        }
+
+        // ---- 烘焙与回放：逐帧快照，不推进物理；主暂停按钮同样暂停烘焙/回放 ----
+        fluidSection("tool.modelling.fluid_bake_section");
+        FluidScene bakeScene = fluidScene;
+        if (bakeScene == null) {
+            ImGui.beginDisabled(true);
+            ImGui.button(I18n.get("tool.modelling.fluid_bake_start") + "##fluid_bake_start");
+            ImGui.endDisabled();
+            ImGuiSafe.textWrapped(I18n.get("tool.modelling.fluid_bake_no_scene_hint"));
+        } else {
+            FluidScene.BakeState bakeState = bakeScene.getBakeState();
+            boolean bakeIdle = bakeState == FluidScene.BakeState.OFF;
+            ImGui.beginDisabled(!bakeIdle);
+            int[] bakeFrames = {fluidBakeFrames};
+            if (ImGui.dragInt(I18n.get("tool.modelling.fluid_bake_frames") + "##fluid_bake_frames",
+                    bakeFrames, 5f, 1, 0, "%d")) {
+                fluidBakeFrames = Math.max(1, bakeFrames[0]);
+            }
+            ImGui.endDisabled();
+            fluidTooltip("tool.modelling.fluid_bake_frames_hint");
+
+            int maxBake = bakeScene.getBakeMaxFramesByMemory();
+            long perFrame = bakeScene.getBakeBytesPerFrameEstimate();
+            long budget = FluidScene.getBakeMemoryBudgetBytes();
+            double totalMb = (double) Math.max(1, fluidBakeFrames) * perFrame / (1024.0 * 1024.0);
+            ImGuiSafe.textWrapped(I18n.get("tool.modelling.fluid_bake_estimate",
+                perFrame / (1024.0 * 1024.0), fluidBakeFrames, totalMb, budget / (1024.0 * 1024.0)));
+            boolean bakeFitsMemory = fluidBakeFrames <= maxBake;
+            if (!bakeFitsMemory) {
+                fluidNotice(FLUID_TEXT_WARN_R, FLUID_TEXT_WARN_G, FLUID_TEXT_WARN_B,
+                    I18n.get("tool.modelling.fluid_bake_memory", fluidBakeFrames, totalMb,
+                        budget / (1024.0 * 1024.0), maxBake));
+            }
+
+            if (bakeIdle) {
+                ImGui.beginDisabled(!bakeFitsMemory || bakeScene.isFailed());
+                if (ImGui.button(I18n.get("tool.modelling.fluid_bake_start") + "##fluid_bake_start")) {
+                    if (bakeScene.startBake(fluidBakeFrames)) {
+                        fluidError = null;
+                        bakeScene.setPaused(false);
+                    }
+                }
+                ImGui.endDisabled();
+                fluidTooltip("tool.modelling.fluid_bake_start_hint");
+                if (bakeScene.hasBakeFrames()) {
+                    ImGui.sameLine();
+                    if (ImGui.button(I18n.get("tool.modelling.fluid_bake_replay") + "##fluid_bake_replay")) {
+                        fluidError = null;
+                        bakeScene.replayBake();
+                    }
+                    fluidTooltip("tool.modelling.fluid_bake_replay_hint");
+                    ImGui.sameLine();
+                    if (ImGui.button(I18n.get("tool.modelling.fluid_bake_clear") + "##fluid_bake_clear")) {
+                        bakeScene.clearBake();
+                    }
+                    fluidTooltip("tool.modelling.fluid_bake_clear_hint");
+                }
+            } else if (bakeState == FluidScene.BakeState.RECORDING) {
+                if (ImGui.button(I18n.get("tool.modelling.fluid_bake_stop") + "##fluid_bake_stop")) {
+                    bakeScene.finishBakeAndReplay();
+                }
+                fluidTooltip("tool.modelling.fluid_bake_stop_hint");
+                ImGui.sameLine();
+                if (ImGui.button(I18n.get("tool.modelling.fluid_bake_clear") + "##fluid_bake_clear")) {
+                    bakeScene.clearBake();
+                }
+                fluidTooltip("tool.modelling.fluid_bake_clear_hint");
+            } else {
+                if (ImGui.button(I18n.get("tool.modelling.fluid_bake_return") + "##fluid_bake_return")) {
+                    bakeScene.stopReplay();
+                }
+                fluidTooltip("tool.modelling.fluid_bake_return_hint");
+                ImGui.sameLine();
+                if (ImGui.button(I18n.get("tool.modelling.fluid_bake_clear") + "##fluid_bake_clear")) {
+                    bakeScene.clearBake();
+                }
+                fluidTooltip("tool.modelling.fluid_bake_clear_hint");
+            }
+            switch (bakeState) {
+                case RECORDING -> ImGuiSafe.textWrapped(I18n.get("tool.modelling.fluid_bake_recording",
+                    Math.min(bakeScene.getBakeFrameCount(), Math.max(1, bakeScene.getBakeTargetFrames())),
+                    Math.max(1, bakeScene.getBakeTargetFrames())));
+                case PLAYING -> ImGuiSafe.textWrapped(I18n.get("tool.modelling.fluid_bake_playing",
+                    bakeScene.getPlaybackFrame() + 1, Math.max(1, bakeScene.getBakeFrameCount())));
+                default -> {
+                    if (bakeScene.hasBakeFrames()) {
+                        ImGuiSafe.textWrapped(I18n.get("tool.modelling.fluid_bake_ready",
+                            bakeScene.getBakeFrameCount(),
+                            bakeScene.getBakeMemoryBytes() / (1024.0 * 1024.0)));
+                    }
+                }
+            }
+            if (bakeScene.getBakeError() != null) {
+                fluidNotice(FLUID_TEXT_ERROR_R, FLUID_TEXT_ERROR_G, FLUID_TEXT_ERROR_B,
+                    I18n.get("tool.modelling.fluid_bake_failed", bakeScene.getBakeError()));
+            }
+        }
+
+        // ---- 域与世界 ----
+        fluidSection("tool.modelling.fluid_domain");
+        float[] width = {fluidWidth};
+        if (ImGui.dragFloat(I18n.get("tool.modelling.fluid_width") + "##fluid_width",
+                width, 0.1f, 0f, 0f, "%.2f")) {
+            fluidWidth = fluidPositive(width[0], fluidWidth);
+            if (fluidScene != null) fluidNeedsRebuild = true;
+        }
+        fluidTooltip("tool.modelling.fluid_domain_hint");
+        float[] height = {fluidHeight};
+        if (ImGui.dragFloat(I18n.get("tool.modelling.fluid_height") + "##fluid_height",
+                height, 0.1f, 0f, 0f, "%.2f")) {
+            fluidHeight = fluidPositive(height[0], fluidHeight);
+            if (fluidScene != null) fluidNeedsRebuild = true;
+        }
+        fluidTooltip("tool.modelling.fluid_domain_hint");
+        float[] depth = {fluidDepth};
+        if (ImGui.dragFloat(I18n.get("tool.modelling.fluid_depth") + "##fluid_depth",
+                depth, 0.1f, 0f, 0f, "%.2f")) {
+            fluidDepth = fluidPositive(depth[0], fluidDepth);
+            if (fluidScene != null) fluidNeedsRebuild = true;
+        }
+        fluidTooltip("tool.modelling.fluid_domain_hint");
+        float[] cellSize = {fluidCellSize};
+        if (ImGui.dragFloat(I18n.get("tool.modelling.fluid_cell_size") + "##fluid_cell_size",
+                cellSize, 0.01f, 0f, 0f, "%.3f")) {
+            fluidCellSize = fluidPositive(cellSize[0], fluidCellSize);
+            if (fluidScene != null) fluidNeedsRebuild = true;
+        }
+        fluidTooltip("tool.modelling.fluid_cell_size_hint");
+
+        boolean useWorld = fluidUseWorldBoxes;
+        if (ImGui.checkbox(I18n.get("tool.modelling.fluid_use_world") + "##fluid_use_world", useWorld)) {
+            fluidUseWorldBoxes = !useWorld;
+            if (fluidScene != null) fluidNeedsRebuild = true;
+        }
+        fluidTooltip("tool.modelling.fluid_world_hint");
+        ImGuiSafe.textWrapped(I18n.get("tool.modelling.fluid_world_hint"));
+        if (fluidPreset != FluidScene.Preset.POOL && !fluidUseWorldBoxes) {
+            fluidNotice(FLUID_TEXT_WARN_R, FLUID_TEXT_WARN_G, FLUID_TEXT_WARN_B,
+                I18n.get("tool.modelling.fluid_world_missing_hint"));
+        }
+        ImGuiSafe.textWrapped(I18n.get("tool.modelling.fluid_center_hint"));
+        ImGui.beginDisabled(fluidScene == null || !canBuild);
+        if (ImGui.button(I18n.get("tool.modelling.fluid_refresh_world") + "##fluid_refresh_world")) {
+            if (fluidScene != null) rebuildFluid();
+        }
+        ImGui.endDisabled();
+        fluidTooltip("tool.modelling.fluid_refresh_world_hint");
+
+        // ---- 流体区域定义（域与流分开：这里的尺寸/偏移不会随域尺寸自动变化） ----
+        fluidSection("tool.modelling.fluid_flow_definition");
+        if (ImGui.beginCombo("##fluid_preset",
+                I18n.get("tool.modelling.fluid_preset") + ": " + fluidPresetName(fluidPreset))) {
+            for (FluidScene.Preset p : FluidScene.Preset.values()) {
+                if (ImGui.selectable(fluidPresetName(p), fluidPreset == p)) {
+                    if (fluidPreset != p) {
+                        fluidPreset = p;
+                        fluidError = null;
+                        resetFluidFlowToPresetDefault();
+                        if (fluidScene != null) fluidNeedsRebuild = true;
+                    }
+                }
+            }
+            ImGui.endCombo();
+        }
+        fluidTooltip("tool.modelling.fluid_preset_hint");
+        ImGuiSafe.textWrapped(fluidPresetHint(fluidPreset));
+        ImGuiSafe.textWrapped(I18n.get("tool.modelling.fluid_flow_hint"));
+
+        float[] flowWidth = {fluidFlowWidth};
+        if (ImGui.dragFloat(I18n.get("tool.modelling.fluid_flow_width") + "##fluid_flow_width",
+                flowWidth, 0.05f, 0f, 0f, "%.2f")) {
+            fluidFlowWidth = fluidPositive(flowWidth[0], fluidFlowWidth);
+            if (fluidScene != null) fluidNeedsRebuild = true;
+        }
+        fluidTooltip("tool.modelling.fluid_flow_size_hint");
+        float[] flowHeight = {fluidFlowHeight};
+        if (ImGui.dragFloat(I18n.get("tool.modelling.fluid_flow_height") + "##fluid_flow_height",
+                flowHeight, 0.05f, 0f, 0f, "%.2f")) {
+            fluidFlowHeight = fluidPositive(flowHeight[0], fluidFlowHeight);
+            if (fluidScene != null) fluidNeedsRebuild = true;
+        }
+        fluidTooltip("tool.modelling.fluid_flow_size_hint");
+        float[] flowDepth = {fluidFlowDepth};
+        if (ImGui.dragFloat(I18n.get("tool.modelling.fluid_flow_depth") + "##fluid_flow_depth",
+                flowDepth, 0.05f, 0f, 0f, "%.2f")) {
+            fluidFlowDepth = fluidPositive(flowDepth[0], fluidFlowDepth);
+            if (fluidScene != null) fluidNeedsRebuild = true;
+        }
+        fluidTooltip("tool.modelling.fluid_flow_size_hint");
+        float[] flowX = {fluidFlowMinX};
+        if (ImGui.dragFloat(I18n.get("tool.modelling.fluid_flow_offset_x") + "##fluid_flow_offset_x",
+                flowX, 0.05f, 0f, 0f, "%.2f")) {
+            fluidFlowMinX = fluidNonNegative(flowX[0], fluidFlowMinX);
+            if (fluidScene != null) fluidNeedsRebuild = true;
+        }
+        fluidTooltip("tool.modelling.fluid_flow_offset_hint");
+        float[] flowY = {fluidFlowMinY};
+        if (ImGui.dragFloat(I18n.get("tool.modelling.fluid_flow_offset_y") + "##fluid_flow_offset_y",
+                flowY, 0.05f, 0f, 0f, "%.2f")) {
+            fluidFlowMinY = fluidNonNegative(flowY[0], fluidFlowMinY);
+            if (fluidScene != null) fluidNeedsRebuild = true;
+        }
+        fluidTooltip("tool.modelling.fluid_flow_offset_hint");
+        float[] flowZ = {fluidFlowMinZ};
+        if (ImGui.dragFloat(I18n.get("tool.modelling.fluid_flow_offset_z") + "##fluid_flow_offset_z",
+                flowZ, 0.05f, 0f, 0f, "%.2f")) {
+            fluidFlowMinZ = fluidNonNegative(flowZ[0], fluidFlowMinZ);
+            if (fluidScene != null) fluidNeedsRebuild = true;
+        }
+        fluidTooltip("tool.modelling.fluid_flow_offset_hint");
+        if (!gridOk) {
+            fluidNotice(FLUID_TEXT_WARN_R, FLUID_TEXT_WARN_G, FLUID_TEXT_WARN_B,
+                I18n.get("tool.modelling.fluid_invalid_grid"));
+        } else if (!flowFits) {
+            fluidNotice(FLUID_TEXT_WARN_R, FLUID_TEXT_WARN_G, FLUID_TEXT_WARN_B,
+                I18n.get("tool.modelling.fluid_flow_outside_hint"));
+        }
+
+        // ---- 流体与外力 ----
+        fluidSection("tool.modelling.fluid_flow");
+        float[] gravity = {fluidGravity};
+        if (ImGui.sliderFloat(I18n.get("tool.modelling.fluid_gravity") + "##fluid_gravity",
+                gravity, 0.0f, 30.0f, "%.2f")) {
+            fluidGravity = fluidClamp(gravity[0], 0f, 30f, 9.81f);
+        }
+        fluidTooltip("tool.modelling.fluid_gravity_hint");
+        float[] wind = {fluidWindX, fluidWindY, fluidWindZ};
+        if (ImGui.sliderFloat3(I18n.get("tool.modelling.fluid_wind") + "##fluid_wind",
+                wind, -FLUID_WIND_LIMIT, FLUID_WIND_LIMIT, "%.2f")) {
+            fluidWindX = fluidClamp(wind[0], -FLUID_WIND_LIMIT, FLUID_WIND_LIMIT, 0f);
+            fluidWindY = fluidClamp(wind[1], -FLUID_WIND_LIMIT, FLUID_WIND_LIMIT, 0f);
+            fluidWindZ = fluidClamp(wind[2], -FLUID_WIND_LIMIT, FLUID_WIND_LIMIT, 0f);
+        }
+        fluidTooltip("tool.modelling.fluid_wind_hint");
+        float[] viscosity = {fluidViscosity};
+        if (ImGui.sliderFloat(I18n.get("tool.modelling.fluid_viscosity") + "##fluid_viscosity",
+                viscosity, 0.0f, 2.0f, "%.2f")) {
+            fluidViscosity = fluidClamp(viscosity[0], 0f, 2f, 0f);
+        }
+        fluidTooltip("tool.modelling.fluid_viscosity_hint");
+        float[] flip = {fluidFlipRatio};
+        if (ImGui.sliderFloat(I18n.get("tool.modelling.fluid_flip_ratio") + "##fluid_flip_ratio",
+                flip, 0.0f, 1.0f, "%.2f")) {
+            fluidFlipRatio = fluidClamp(flip[0], 0f, 1f, 0.97f);
+        }
+        fluidTooltip("tool.modelling.fluid_flip_ratio_hint");
+        ImGuiSafe.textWrapped(I18n.get("tool.modelling.fluid_spray_hint"));
+
+        // ---- 求解器 ----
+        fluidSection("tool.modelling.fluid_solver");
+        int[] iterations = {fluidIterations};
+        if (ImGui.sliderInt(I18n.get("tool.modelling.fluid_iterations") + "##fluid_iterations",
+                iterations, 10, 120)) {
+            fluidIterations = Math.max(10, Math.min(120, iterations[0]));
+        }
+        fluidTooltip("tool.modelling.fluid_iterations_hint");
+        float[] sor = {fluidSorOmega};
+        if (ImGui.sliderFloat(I18n.get("tool.modelling.fluid_sor") + "##fluid_sor",
+                sor, 1.0f, 1.95f, "%.2f")) {
+            fluidSorOmega = fluidClamp(sor[0], 1.0f, 1.95f, 1.7f);
+        }
+        fluidTooltip("tool.modelling.fluid_sor_hint");
+        float[] density = {fluidDensityCorrection};
+        if (ImGui.sliderFloat(I18n.get("tool.modelling.fluid_density_correction") + "##fluid_density_correction",
+                density, 0.0f, 1.0f, "%.2f")) {
+            fluidDensityCorrection = fluidClamp(density[0], 0f, 1f, 0.25f);
+        }
+        fluidTooltip("tool.modelling.fluid_density_correction_hint");
+        float[] maxSpeed = {fluidMaxSpeed};
+        if (ImGui.sliderFloat(I18n.get("tool.modelling.fluid_max_speed") + "##fluid_max_speed",
+                maxSpeed, 5.0f, 40.0f, "%.1f")) {
+            fluidMaxSpeed = fluidClamp(maxSpeed[0], 5f, 40f, 20f);
+        }
+        fluidTooltip("tool.modelling.fluid_max_speed_hint");
+        int[] substeps = {fluidSubsteps};
+        if (ImGui.sliderInt(I18n.get("tool.modelling.fluid_substeps") + "##fluid_substeps",
+                substeps, 1, 4)) {
+            fluidSubsteps = Math.max(1, Math.min(4, substeps[0]));
+        }
+        fluidTooltip("tool.modelling.fluid_substeps_hint");
+
+        // ---- 泡沫 ----
+        fluidSection("tool.modelling.fluid_foam");
+        float[] foamThreshold = {fluidFoamThreshold};
+        if (ImGui.sliderFloat(I18n.get("tool.modelling.fluid_foam_threshold") + "##fluid_foam_threshold",
+                foamThreshold, 0.0f, 10.0f, "%.2f")) {
+            fluidFoamThreshold = fluidClamp(foamThreshold[0], 0f, 10f, 3.5f);
+        }
+        fluidTooltip("tool.modelling.fluid_foam_threshold_hint");
+        float[] foamGain = {fluidFoamGain};
+        if (ImGui.sliderFloat(I18n.get("tool.modelling.fluid_foam_gain") + "##fluid_foam_gain",
+                foamGain, 0.0f, 1.0f, "%.2f")) {
+            fluidFoamGain = fluidClamp(foamGain[0], 0f, 1f, 0.10f);
+        }
+        fluidTooltip("tool.modelling.fluid_foam_gain_hint");
+        float[] foamDecay = {fluidFoamDecay};
+        if (ImGui.sliderFloat(I18n.get("tool.modelling.fluid_foam_decay") + "##fluid_foam_decay",
+                foamDecay, 0.0f, 1.0f, "%.2f")) {
+            fluidFoamDecay = fluidClamp(foamDecay[0], 0f, 1f, 0.90f);
+        }
+        fluidTooltip("tool.modelling.fluid_foam_decay_hint");
+
+        ImGui.separator();
+        ImGuiSafe.textWrapped(I18n.get("tool.modelling.fluid_params_hint"));
+    }
+
     @SuppressWarnings("unchecked")
     private void executeVoxel() {
         executeVoxel(null);
@@ -538,8 +1398,9 @@ public class ModellingTool extends AbstractVoxelTool {
      *         当成一次成功的执行去清空控制点。
      */
     private boolean executeVoxel(AdditionalUndoOperation undoOp) {
-        // 布料控制页打开或布料姿态已固定时屏蔽普通体素化（固定姿态有专用面板/按钮）。
-        if (clothPageOpen || clothScene != null || engine.hasFrozenCloth()) return false;
+        // 布料/流体控制页打开或布料姿态已固定时屏蔽普通体素化（固定姿态有专用面板/按钮）。
+        if (clothPageOpen || clothScene != null || fluidPageOpen || fluidScene != null
+            || engine.hasFrozenCloth()) return false;
         engine.forceComputeMesh();
         syncMeshCache();
         if (engine.cachedFaces == null || engine.cachedVertices == null) return false;
@@ -642,6 +1503,8 @@ public class ModellingTool extends AbstractVoxelTool {
             syncMeshCache();
             return;
         }
+        // 固定姿态期间入口面板被固定布料面板替换：明确告知流体页此时不可用，避免用户找不到入口。
+        fluidNotice(0.65f, 0.65f, 0.65f, I18n.get("tool.modelling.fluid_frozen_hint"));
         ImGui.separator();
     }
 
@@ -815,28 +1678,33 @@ public class ModellingTool extends AbstractVoxelTool {
     @Override
     public void displayImguiOptions() {
         discardFrozenIfWorldChanged();
+        discardFluidIfWorldChanged();
         if (engine.hasFrozenCloth()) {
             displayFrozenClothPanel();
             return;
         }
         // 与刚体物理页一致：顶部入口按钮切到独立控制页；打开期间不再显示建模编辑控件。
         ImGui.separator();
-        if (ImGui.button(I18n.get(clothPageOpen
-                ? "tool.modelling.cloth_back" : "tool.modelling.cloth") + "##cloth_page")) {
-            if (clothPageOpen) {
-                closeClothPage();
-            } else {
-                clothPageOpen = true;
-                clothError = null;
-                engine.forceComputeMesh();
-                syncMeshCache();
-            }
-        }
-        ImGui.separator();
         if (clothPageOpen) {
+            // 布料页：顶部返回按钮（沿用原 ##cloth_page 与文案）；打开期间隐藏建模控件与流体入口。
+            if (ImGui.button(I18n.get("tool.modelling.cloth_back") + "##cloth_page")) closeClothPage();
+            ImGui.separator();
             displayClothPage();
             return;
         }
+        if (fluidPageOpen) {
+            // 流体页：顶部返回按钮释放场景并恢复建模页。
+            if (ImGui.button(I18n.get("tool.modelling.fluid_back") + "##fluid_back")) closeFluidPage();
+            ImGui.separator();
+            displayFluidPage();
+            return;
+        }
+        // 建模编辑态：布料与流体两个入口纵向各占一行（互斥；打开一个前由 open*Page 关闭另一个）。
+        // 不并排：Axiom 工具面板很窄（约 156px），sameLine 溢出后第二个按钮文字被裁切，
+        // 且点击区域会与第一个按钮重叠（点布料按钮右侧误触发布料页）。
+        if (ImGui.button(I18n.get("tool.modelling.cloth") + "##cloth_page")) openClothPage();
+        if (ImGui.button(I18n.get("tool.modelling.fluid") + "##fluid_page")) openFluidPage();
+        ImGui.separator();
 
         String modeLabel = switch (engine.mode) {
             case FLAT -> I18n.get("tool.modelling.mode_flat");
@@ -1228,7 +2096,8 @@ public class ModellingTool extends AbstractVoxelTool {
 
     @Override
     public UserAction.ActionResult callAction(UserAction action, Object data) {
-        if (clothPageOpen || engine.hasFrozenCloth()) {
+        if (clothPageOpen || fluidPageOpen || clothScene != null || fluidScene != null
+            || engine.hasFrozenCloth()) {
             // 与刚体物理页一致：控制页打开或固定姿态时屏蔽会编辑/应用/撤销建模的操作；
             // Ctrl+右键平移走 PAN_CAMERA 分支，不受影响。
             switch (action) {
@@ -1445,6 +2314,7 @@ public class ModellingTool extends AbstractVoxelTool {
 
     public void reset() {
         closeClothPage();
+        closeFluidPage();
         engine.cachedFaces = null; engine.cachedVertices = null; engine.lastGizmoHash = 0;
         engine.surfaceTopVerts = null; engine.surfaceTopFaces = null;
         syncMeshCache();
@@ -1452,7 +2322,8 @@ public class ModellingTool extends AbstractVoxelTool {
 
     @Override
     public void toolDeselected() {
-        // 切换工具时退出布料控制页并停止预览；与 ShapeTool 退出刚体物理页的行为一致。
+        // 切换工具时退出布料/流体控制页并停止预览；与 ShapeTool 退出刚体物理页的行为一致。
         closeClothPage();
+        closeFluidPage();
     }
 }
