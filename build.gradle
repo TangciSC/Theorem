@@ -13,6 +13,14 @@ base {
 loom {
     splitEnvironmentSourceSets()
 
+    runs {
+        client {
+            // 仅开发测试客户端（IDEA 的 Minecraft Client -> :runClient）使用 24G 堆；
+            // 不写入模组 JAR，也不改变模组自身的任何内存/容量逻辑。
+            jvmArguments.add("-Xmx24g")
+        }
+    }
+
     mods {
         "theorem" {
             sourceSet sourceSets.main
